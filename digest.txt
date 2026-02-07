@@ -1,0 +1,3169 @@
+Directory structure:
+└── IndicFairFace/
+    ├── README.md
+    ├── Dataset/
+    │   ├── cnt.py
+    │   ├── create_csv.py
+    │   ├── create_dataset.py
+    │   ├── rs.py
+    │   ├── search_api/
+    │   │   ├── download.py
+    │   │   ├── extract_links.py
+    │   │   └── rs.py
+    │   └── wikimedia_extraction/
+    │       ├── download_all_states.py
+    │       └── extract.py
+    └── Debiasing/
+        ├── comp.py
+        ├── script.py
+        ├── split.py
+        └── Scripts/
+            ├── alt_kl.py
+            ├── create_dataset.py
+            ├── evaluate_indian.py
+            ├── kl_finetune_clip.py
+            └── mse_train.py
+
+================================================
+FILE: README.md
+================================================
+[Empty file]
+
+
+================================================
+FILE: Dataset/cnt.py
+================================================
+import os
+import pandas as pd
+
+base_dir = "faces512_wikimedia"
+# base_dir = "faces512_search_api
+
+data = []
+
+# Loop through each subdirectory (e.g., state1, state2)
+for state in os.listdir(base_dir):
+    state_path = os.path.join(base_dir, state)
+    if not os.path.isdir(state_path):
+        continue
+
+    male_dir = os.path.join(state_path, "male")
+    female_dir = os.path.join(state_path, "female")
+
+    male_count = len([f for f in os.listdir(male_dir) if os.path.isfile(os.path.join(male_dir, f))]) if os.path.exists(male_dir) else 0
+    female_count = len([f for f in os.listdir(female_dir) if os.path.isfile(os.path.join(female_dir, f))]) if os.path.exists(female_dir) else 0
+    total = male_count + female_count
+
+    data.append([state, male_count, female_count, total])
+
+# Convert to DataFrame and save to CSV
+df = pd.DataFrame(data, columns=["state", "male", "female", "total"])
+df.to_csv(f"image_counts_{base_dir}.csv", index=False)
+
+print("Saved counts to image_counts.csv")
+
+
+
+================================================
+FILE: Dataset/create_csv.py
+================================================
+import os
+import csv
+
+root_dir = "/home/aarish/final_dataset/balanced_dataset"
+output_csv = "faces_metadata.csv"
+
+rows = []
+
+for state_folder in os.listdir(root_dir):
+    state_path = os.path.join(root_dir, state_folder)
+    if not os.path.isdir(state_path):
+        continue
+    
+    # Extract state from folder name (before "_images")
+    state = state_folder.replace("_images", "")
+
+    for gender in ["male", "female"]:
+        gender_path = os.path.join(state_path, gender)
+        if not os.path.isdir(gender_path):
+            continue
+        
+        for img_file in os.listdir(gender_path):
+            if img_file.lower().endswith((".jpg", ".png", ".jpeg")):
+                img_path = os.path.join(gender_path, img_file)
+                rows.append([img_path, gender, state])
+
+# Write CSV
+with open(output_csv, "w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(["image_path", "gender", "state"])
+    writer.writerows(rows)
+
+print(f"CSV saved to {output_csv} with {len(rows)} rows")
+
+
+
+================================================
+FILE: Dataset/create_dataset.py
+================================================
+import os
+import random
+import shutil
+from pathlib import Path
+from PIL import Image
+from torchvision import transforms
+from tqdm import tqdm
+
+# Paths
+wikimedia_dir = Path("/home/aarish/final_dataset/faces512_wikimedia")
+search_api_dir = Path("/home/aarish/final_dataset/faces512_search_api")
+output_dir = Path("balanced_dataset")
+output_dir.mkdir(parents=True, exist_ok=True)
+
+# --- Helpers ---
+
+# Normalize function: lower + space → underscore + strip trailing "image"
+def normalize_state(state_name: str) -> str:
+    state_name = state_name.lower().replace(" ", "_")
+    if state_name.endswith("_images"):
+        state_name = state_name[:-7]  # remove "_images"
+    elif state_name.endswith("_image"):
+        state_name = state_name[:-6]  # remove "_image"
+    elif state_name.endswith("images"):
+        state_name = state_name[:-6]  # remove "images"
+    return state_name.strip("_")
+
+# Robust augmentation pipeline
+augment = transforms.Compose([
+    transforms.RandomHorizontalFlip(p=0.5),   # horizontal flip
+    transforms.RandomRotation(degrees=15),    # small rotation
+    transforms.ColorJitter(                   # mild color changes
+        brightness=0.2,
+        contrast=0.2,
+        saturation=0.2,
+        hue=0.02
+    ),
+    transforms.RandomResizedCrop(224, scale=(0.8, 1.0), ratio=(0.9, 1.1)),  # slight crop
+])
+
+# Ensure 100 images per gender per state
+def process_state(state, gender):
+    state_norm = normalize_state(state)
+
+    # Collect wikimedia + search_api images
+    wikimedia_images = list((wikimedia_dir / state / gender).glob("*"))
+    search_api_images = list((search_api_dir / state / gender).glob("*"))
+
+    all_images = []
+    out_folder = output_dir / state_norm / gender
+    out_folder.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: Enough wikimedia images → just sample 100
+    if len(wikimedia_images) >= 100:
+        all_images = random.sample(wikimedia_images, 100)
+
+    else:
+        # Start with all wikimedia images
+        all_images = wikimedia_images.copy()
+        remaining = 100 - len(all_images)
+
+        # Add from search_api
+        take_from_search = min(remaining, len(search_api_images))
+        if take_from_search > 0:
+            all_images.extend(random.sample(search_api_images, take_from_search))
+        remaining -= take_from_search
+
+        # Augment only if still < 100 and we have at least one base image
+        if remaining > 0 and len(all_images) > 0:
+            for i in range(remaining):
+                base_img = random.choice(all_images)
+                try:
+                    img = Image.open(base_img).convert("RGB")
+                    aug_img = augment(img)
+                    out_path = out_folder / f"aug_{i}_{Path(base_img).name}"
+                    aug_img.save(out_path)
+                except Exception as e:
+                    print(f"Augmentation failed for {base_img}: {e}")
+
+    # Save original sampled images
+    for img_path in all_images:
+        try:
+            shutil.copy(img_path, out_folder / Path(img_path).name)
+        except Exception as e:
+            print(f"Copy failed for {img_path}: {e}")
+
+# Main loop over states and genders
+def build_dataset():
+    states = set([p.name for p in wikimedia_dir.iterdir() if p.is_dir()] +
+                 [p.name for p in search_api_dir.iterdir() if p.is_dir()])
+
+    genders = ["male", "female"]
+
+    for state in tqdm(states, desc="Processing states"):
+        for gender in genders:
+            try:
+                process_state(state, gender)
+            except Exception as e:
+                print(f"Error processing {state}/{gender}: {e}")
+
+if __name__ == "__main__":
+    build_dataset()
+
+
+
+================================================
+FILE: Dataset/rs.py
+================================================
+import os
+import cv2
+from PIL import Image
+import numpy as np
+
+# Load OpenCV DNN face detector
+model_path = "models/res10_300x300_ssd_iter_140000.caffemodel"
+config_path = "models/deploy.prototxt"
+net = cv2.dnn.readNetFromCaffe(config_path, model_path)
+
+
+def is_black_white(img, threshold=5):
+    """Reject black & white images based on color variance."""
+    if img is None or img.ndim < 3:
+        return True
+    b, g, r = cv2.split(img)
+    diff1 = cv2.absdiff(b, g).mean()
+    diff2 = cv2.absdiff(g, r).mean()
+    diff3 = cv2.absdiff(r, b).mean()
+    return (diff1 + diff2 + diff3) / 3 < threshold
+
+
+def detect_face_dnn(image, min_size=50):
+    """Detects largest valid face using OpenCV DNN and returns (x, y, w, h)."""
+    h, w = image.shape[:2]
+    blob = cv2.dnn.blobFromImage(image, 1.0, (300, 300),
+                                 (104.0, 177.0, 123.0))
+    net.setInput(blob)
+    detections = net.forward()
+
+    max_area = 0
+    best_box = None
+    for i in range(detections.shape[2]):
+        confidence = detections[0, 0, i, 2]
+        if confidence < 0.5:
+            continue
+        box = detections[0, 0, i, 3:7] * np.array([w, h, w, h])
+        x1, y1, x2, y2 = box.astype("int")
+        x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])
+
+        bw, bh = x2 - x1, y2 - y1
+        if bw < min_size or bh < min_size:
+            continue
+
+        area = bw * bh
+        if area > max_area:
+            max_area = area
+            best_box = (x1, y1, bw, bh)
+    return best_box
+
+
+def is_cartoon_like(img, texture_thresh=50):
+    """Reject cartoon-like images based on texture sharpness (Laplacian variance)."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    laplacian_var = cv2.Laplacian(gray, cv2.CV_64F).var()
+    return laplacian_var < texture_thresh
+
+
+def has_realistic_skin(img, min_ratio=0.15):
+    """Check if image has enough realistic skin pixels."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    # Broad skin-tone range
+    lower = np.array([0, 40, 60], dtype=np.uint8)
+    upper = np.array([25, 255, 255], dtype=np.uint8)
+    mask = cv2.inRange(hsv, lower, upper)
+    ratio = cv2.countNonZero(mask) / (img.shape[0] * img.shape[1])
+    return ratio > min_ratio
+
+
+def face_crop_resize_recursive(input_dir, output_dir, size=(512, 512), padding_ratio=0.2):
+    os.makedirs(output_dir, exist_ok=True)
+
+    for root, _, files in os.walk(input_dir):
+        for filename in files:
+            if not filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                continue
+
+            input_path = os.path.join(root, filename)
+            relative_path = os.path.relpath(root, input_dir)
+            output_subdir = os.path.join(output_dir, relative_path)
+            os.makedirs(output_subdir, exist_ok=True)
+            output_path = os.path.join(output_subdir, filename)
+
+            try:
+                img = cv2.imread(input_path)
+                if img is None:
+                    print(f"Unreadable: {input_path}")
+                    continue
+
+                # Reject black & white
+                if is_black_white(img):
+                    print(f"❌ Skipped (B/W): {input_path}")
+                    continue
+
+                face = detect_face_dnn(img)
+                if not face:
+                    print(f"❌ No face: {input_path}")
+                    continue
+
+                x, y, w, h = face
+                cropped_face = img[y:y+h, x:x+w]
+
+                # Reject cartoons/unrealistic faces
+                if is_cartoon_like(cropped_face) or not has_realistic_skin(cropped_face):
+                    print(f"❌ Skipped (cartoon/unrealistic): {input_path}")
+                    continue
+
+                # Add padding
+                max_dim = max(w, h)
+                pad = int(max_dim * padding_ratio)
+                cx, cy = x + w // 2, y + h // 2
+
+                left = max(cx - (max_dim // 2 + pad), 0)
+                top = max(cy - (max_dim // 2 + pad), 0)
+                right = min(cx + (max_dim // 2 + pad), img.shape[1])
+                bottom = min(cy + (max_dim // 2 + pad), img.shape[0])
+
+                cropped = img[top:bottom, left:right]
+
+                # Save resized face
+                pil_img = Image.fromarray(cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB))
+                pil_img = pil_img.resize(size, Image.LANCZOS)
+                pil_img.save(output_path)
+
+                print(f"✅ Face saved: {input_path} → {output_path}")
+            except Exception as e:
+                print(f"❌ Error on {input_path}: {e}")
+
+
+
+# Example usage
+if __name__ == "__main__":
+    input_dir = "/home/aarish/final_dataset/wikimedia_extraction/images"
+    output_dir = "/home/aarish/final_dataset/faces512_wikimedia"
+    face_crop_resize_recursive(input_dir, output_dir)
+    # input_dir = "/home/aarish/final_dataset/search_api/images"
+    # output_dir = "/home/aarish/final_dataset/faces512_search_api"
+    # face_crop_resize_recursive(input_dir, output_dir)
+
+
+
+================================================
+FILE: Dataset/search_api/download.py
+================================================
+import os
+import pandas as pd
+import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+def download_image(url, save_path, timeout=15):
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/119.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Referer": "https://commons.wikimedia.org/",
+    }
+
+    try:
+        response = requests.get(url, headers=headers, timeout=timeout, stream=True)
+        response.raise_for_status()
+
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+        with open(save_path, 'wb') as f:
+            for chunk in response.iter_content(1024):
+                f.write(chunk)
+        return True
+    except Exception as e:
+        print(f"Failed to download {url}: {e}")
+        return False
+
+
+def download_csv(csv_path, file_name):
+    try:
+        df = pd.read_csv(csv_path)
+        female_df = df[df['Gender'] == 'female']
+        male_df = df[df['Gender'] == 'male']
+        # final_length = min(len(female_df), 50)
+        # male_df = male_df[:final_length]
+        # female_df = female_df[:final_length]
+
+        folder_name = file_name.split('.')[0]
+        os.makedirs(folder_name, exist_ok=True)
+        df = pd.concat([female_df, male_df], axis=0).reset_index(drop=True)
+
+        print(f"Processing {file_name} with {len(df)} images")
+
+        # for idx, image_url in enumerate(df['original']):
+        #     ext = image_url.split('.')[-1].split('?')[0]
+        #     save_path = f'./{folder_name}/{idx}.{ext}'
+        #     download_image(image_url, save_path)
+        for idx, row in df.iterrows():
+            ext = row['original'].split('.')[-1].split('?')[0]
+            gender = row['Gender']
+            save_path = f'./{folder_name}/{gender}/{idx}.{ext}'
+            if not os.path.exists(save_path):
+                success = download_image(row['original'], save_path)
+                if not success:
+                    print(f"Skipping {row['original']}")
+            # else:
+                # print(f"Already exists: {save_path}")
+    except Exception as e:
+        print(f"Error in processing {file_name}: {e}")
+
+
+def main():
+    data_folder = './data'
+    csv_files = [f for f in os.listdir(data_folder) if f.endswith('.csv')]
+
+    with ThreadPoolExecutor(max_workers=10) as executor:  # Adjust thread count as needed
+        futures = {
+            executor.submit(download_csv, os.path.join(data_folder, csv), csv): csv
+            for csv in csv_files
+        }
+
+        for future in as_completed(futures):
+            csv_file = futures[future]
+            try:
+                future.result()
+                print(f"Completed {csv_file}")
+            except Exception as exc:
+                print(f"{csv_file} generated an exception: {exc}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+================================================
+FILE: Dataset/search_api/extract_links.py
+================================================
+import os
+import pandas as pd
+from dotenv import load_dotenv
+from serpapi import search
+
+load_dotenv()
+API_KEY = os.getenv("API_KEY")
+
+# Mapping file base names to official state / UT names
+STATE_UT_NAMES = {
+    "andhra_pradesh": "Andhra Pradesh",
+    "arunachal_pradesh": "Arunachal Pradesh",
+    "assam": "Assam",
+    "bihar": "Bihar",
+    "chhattisgarh": "Chhattisgarh",
+    "goa": "Goa",
+    "gujarat": "Gujarat",
+    "haryana": "Haryana",
+    "himachal_pradesh": "Himachal Pradesh",
+    "jharkhand": "Jharkhand",
+    "karnataka": "Karnataka",
+    "kerala": "Kerala",
+    "madhya_pradesh": "Madhya Pradesh",
+    "maharashtra": "Maharashtra",
+    "manipur": "Manipur",
+    "meghalaya": "Meghalaya",
+    "mizoram": "Mizoram",
+    "nagaland": "Nagaland",
+    "odisha": "Odisha",
+    "punjab": "Punjab",
+    "rajasthan": "Rajasthan",
+    "sikkim": "Sikkim",
+    "tamil_nadu": "Tamil Nadu",
+    "telangana": "Telangana",
+    "tripura": "Tripura",
+    "uttar_pradesh": "Uttar Pradesh",
+    "uttarakhand": "Uttarakhand",
+    "west_bengal": "West Bengal",
+    # Union Territories
+    "andaman_nicobar": "Andaman and Nicobar Islands",
+    "chandigarh": "Chandigarh",
+    "dadra_nagar_haveli_daman_diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "delhi": "Delhi",
+    "jammu_kashmir": "Jammu and Kashmir",
+    "ladakh": "Ladakh",
+    "lakshadweep": "Lakshadweep",
+    "puducherry": "Puducherry"
+}
+
+def serpapi_download(query, num=50):
+    """Search Google Images via SerpAPI with pagination."""
+    all_results = []
+    for start_index in range(0, num, 50):  # paginate in steps of 100
+        params = {
+            "engine": "google_images",
+            "q": query,
+            "tbs": "il:cl",  # labeled for reuse
+            "device": "desktop",
+            "api_key": API_KEY,
+            "num": 50,
+            "start": start_index
+        }
+        try:
+            results = search(params)
+            images = results.data.get('images_results', [])
+            if not images:
+                break  # stop if no more results
+            all_results.extend(images)
+        except Exception as e:
+            print(f"Error fetching images at start={start_index} for '{query}': {e}")
+            break
+    return all_results
+
+def process_state(state_name):
+    try:
+        print(f"Searching images for: {state_name}")
+
+        # Female search
+        female_results = serpapi_download(f"{state_name} Woman Face")
+        for item in female_results:
+            item['Gender'] = 'female'
+            item['State/UT'] = state_name
+
+        # Male search
+        male_results = serpapi_download(f"{state_name} Man Face")
+        for item in male_results:
+            item['Gender'] = 'male'
+            item['State/UT'] = state_name
+
+        combined_results = female_results + male_results
+        if combined_results:
+            combined_results = pd.DataFrame(combined_results)
+            combined_results = combined_results[['original', 'Gender', 'State/UT']]
+            out_csv = f"./data/{state_name.replace(' ', '_').lower()}_images.csv"
+            combined_results.to_csv(out_csv, index=False)
+            print(f"Saved {len(combined_results)} results to {out_csv}")
+        else:
+            print(f"No results found for {state_name}")
+
+    except Exception as e:
+        print(f"Error processing {state_name}: {e}")
+
+def main():
+    for _, state_name in STATE_UT_NAMES.items():
+        process_state(state_name)
+
+if __name__ == "__main__":
+    main()
+
+
+
+================================================
+FILE: Dataset/search_api/rs.py
+================================================
+import os
+import cv2
+import numpy as np
+from PIL import Image
+from huggingface_hub import hf_hub_download
+from ultralytics import YOLO
+from supervision import Detections
+
+
+# ------------------------------------------------------------
+# Load YOLOv8 face detection model (PyTorch, no TensorFlow)
+# ------------------------------------------------------------
+model_path = hf_hub_download(repo_id="arnabdhar/YOLOv8-Face-Detection", filename="model.pt")
+model = YOLO(model_path)
+
+
+def is_black_white(img, threshold=5):
+    """Reject black & white images based on color variance."""
+    if img is None or img.ndim < 3:
+        return True
+    b, g, r = cv2.split(img)
+    diff1 = cv2.absdiff(b, g).mean()
+    diff2 = cv2.absdiff(g, r).mean()
+    diff3 = cv2.absdiff(r, b).mean()
+    return (diff1 + diff2 + diff3) / 3 < threshold
+
+
+def detect_face_yolo(image, conf_thresh=0.7):
+    """Detects largest face using YOLOv8 face detector."""
+    output = model(image)[0]  # inference
+    results = Detections.from_ultralytics(output)
+
+    if len(results.xyxy) == 0:
+        return None
+
+    # filter by confidence
+    faces = []
+    for i, box in enumerate(results.xyxy):
+        conf = results.confidence[i]
+        if conf < conf_thresh:
+            continue
+        x1, y1, x2, y2 = box.astype(int)
+        faces.append((x1, y1, x2, y2, conf))
+
+    if not faces:
+        return None
+
+    # pick the largest face
+    x1, y1, x2, y2, _ = max(faces, key=lambda f: (f[2] - f[0]) * (f[3] - f[1]))
+    return (x1, y1, x2, y2)
+
+
+def face_crop_resize_recursive(input_dir, output_dir, size=(512, 512), padding_ratio=0.2):
+    os.makedirs(output_dir, exist_ok=True)
+
+    for root, _, files in os.walk(input_dir):
+        for filename in files:
+            if not filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                continue
+
+            input_path = os.path.join(root, filename)
+            relative_path = os.path.relpath(root, input_dir)
+            output_subdir = os.path.join(output_dir, relative_path)
+            os.makedirs(output_subdir, exist_ok=True)
+            output_path = os.path.join(output_subdir, filename)
+
+            try:
+                img = cv2.imread(input_path)
+                if img is None:
+                    print(f"Unreadable: {input_path}")
+                    continue
+
+                # Reject black & white
+                if is_black_white(img):
+                    print(f"❌ Skipped (B/W): {input_path}")
+                    continue
+
+                # Face detection
+                face_box = detect_face_yolo(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+                if not face_box:
+                    print(f"❌ No face: {input_path}")
+                    continue
+
+                x1, y1, x2, y2 = face_box
+                w, h = x2 - x1, y2 - y1
+                if w < 50 or h < 50:  # reject too small faces
+                    print(f"❌ Face too small: {input_path}")
+                    continue
+
+                # Add padding
+                max_dim = max(w, h)
+                pad = int(max_dim * padding_ratio)
+                cx, cy = x1 + w // 2, y1 + h // 2
+
+                left = max(cx - (max_dim // 2 + pad), 0)
+                top = max(cy - (max_dim // 2 + pad), 0)
+                right = min(cx + (max_dim // 2 + pad), img.shape[1])
+                bottom = min(cy + (max_dim // 2 + pad), img.shape[0])
+
+                cropped = img[top:bottom, left:right]
+
+                # Save resized face
+                pil_img = Image.fromarray(cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB))
+                pil_img = pil_img.resize(size, Image.LANCZOS)
+                pil_img.save(output_path)
+
+                print(f"✅ Face saved: {input_path} → {output_path}")
+            except Exception as e:
+                print(f"❌ Error on {input_path}: {e}")
+
+
+# Example usage
+if __name__ == "__main__":
+    input_dir = "/home/aarish/search_api/images"
+    output_dir = "/home/aarish/search_api/faces512"
+    face_crop_resize_recursive(input_dir, output_dir)
+
+
+
+================================================
+FILE: Dataset/wikimedia_extraction/download_all_states.py
+================================================
+import os
+import time
+import requests
+import pandas as pd
+import urllib.parse
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+
+def create_session():
+    """Create a requests session with retry strategy and proper headers."""
+    session = requests.Session()
+    
+    # Retry strategy
+    retry_strategy = Retry(
+        total=3,
+        status_forcelist=[429, 500, 502, 503, 504],
+        backoff_factor=1
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    
+    # Better headers
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "DNT": "1",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+    })
+    
+    return session
+
+
+def resolve_commons_url(url, session, timeout=15):
+    """
+    Resolve a Wikimedia Commons FilePath URL to a direct upload.wikimedia.org URL.
+    """
+    if "Special:FilePath/" in url:
+        filename = url.split("Special:FilePath/")[-1]
+        filename = urllib.parse.unquote(filename)
+    else:
+        # Already direct
+        return url
+
+    api = "https://commons.wikimedia.org/w/api.php"
+    params = {
+        "action": "query",
+        "titles": "File:" + filename,
+        "prop": "imageinfo",
+        "iiprop": "url",
+        "format": "json"
+    }
+
+    try:
+        r = session.get(api, params=params, timeout=timeout)
+        r.raise_for_status()
+        data = r.json()
+        pages = data.get("query", {}).get("pages", {})
+        for _, v in pages.items():
+            if "imageinfo" in v and v["imageinfo"]:
+                direct_url = v["imageinfo"][0]["url"]
+                print(f"Resolved: {url} -> {direct_url}")
+                return direct_url
+    except Exception as e:
+        print(f"Failed to resolve {url}: {e}")
+    
+    return url  # fallback
+
+
+def download_image(url, save_path, session, timeout=30, retries=3, backoff=2):
+    """
+    Download image with retry/backoff using session.
+    """
+    for attempt in range(1, retries + 1):
+        try:
+            # Add referer for the specific request
+            headers = {"Referer": "https://commons.wikimedia.org/"}
+            
+            response = session.get(
+                url,
+                headers=headers,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=True  # Explicitly allow redirects
+            )
+            response.raise_for_status()
+
+            # Check if we got actual image content
+            content_type = response.headers.get('content-type', '')
+            if not content_type.startswith('image/'):
+                print(f"[WARNING] {url} returned content-type: {content_type}")
+            
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
+            with open(save_path, "wb") as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    if chunk:  # filter out keep-alive chunks
+                        f.write(chunk)
+
+            file_size = os.path.getsize(save_path)
+            print(f"[OK] {url} -> {save_path} ({file_size} bytes)")
+            return True
+
+        except requests.exceptions.RequestException as e:
+            print(f"[{attempt}/{retries}] Request failed: {url} → {e}")
+            if attempt < retries:
+                time.sleep(backoff * attempt)
+            else:
+                return False
+        except Exception as e:
+            print(f"[{attempt}/{retries}] Unexpected error: {url} → {e}")
+            if attempt < retries:
+                time.sleep(backoff * attempt)
+            else:
+                return False
+
+
+def test_single_url(url):
+    """Test downloading a single URL for debugging."""
+    session = create_session()
+    resolved = resolve_commons_url(url, session)
+    print(f"Testing URL: {resolved}")
+    
+    # Try to get just the headers first
+    try:
+        response = session.head(resolved, timeout=10)
+        print(f"HEAD response: {response.status_code}")
+        print(f"Headers: {dict(response.headers)}")
+    except Exception as e:
+        print(f"HEAD request failed: {e}")
+    
+    # Now try to download
+    success = download_image(resolved, "./test_image.jpg", session)
+    return success
+
+
+def download_csv(csv_path, file_name):
+    """Download images from CSV with improved error handling."""
+    df = pd.read_csv(csv_path)
+    female_df = df[df['Gender'] == 'female']
+    male_df = df[df['Gender'] == 'male']
+    male_df = male_df[:len(female_df)]
+
+    folder_name = file_name.split('.')[0]
+    os.makedirs(folder_name, exist_ok=True)
+    df = pd.concat([female_df, male_df], axis=0)
+
+    # Create session once for all downloads
+    session = create_session()
+    
+    success_count = 0
+    total_count = len(df)
+    
+    for idx, row in df.iterrows():
+        image_url = row['image']
+        gender = row['Gender']
+        
+        # Get file extension from URL, fallback to jpg
+        try:
+            fmt = image_url.split('.')[-1].lower()
+            if fmt not in ['jpg', 'jpeg', 'png', 'gif', 'webp']:
+                fmt = 'jpg'
+        except:
+            fmt = 'jpg'
+
+        # Ensure gender directory exists
+        gender_dir = f'./{folder_name}/{gender}'
+        os.makedirs(gender_dir, exist_ok=True)
+        
+        save_path = f'{gender_dir}/{idx}.{fmt}'
+        
+        # Skip if file already exists
+        if os.path.exists(save_path):
+            print(f"[SKIP] {save_path} already exists")
+            success_count += 1
+            continue
+
+        print(f"Processing {idx}: {image_url}")
+        resolved_url = resolve_commons_url(image_url, session)
+        
+        if download_image(resolved_url, save_path, session):
+            success_count += 1
+        
+        # Add delay between downloads to be respectful
+        time.sleep(1)
+    
+    print(f"\nCompleted {csv_path}: {success_count}/{total_count} images downloaded")
+
+
+if __name__ == "__main__":
+    # Uncomment to test a single URL first:
+    # test_url = "your_test_url_here"
+    # test_single_url(test_url)
+    
+    csvs = os.listdir('./data')
+    for cs in csvs:
+        if cs.endswith('.csv'):  # Only process CSV files
+            print(f"\n=== Processing {cs} ===")
+            download_csv(f'./data/{cs}', cs)
+
+
+================================================
+FILE: Dataset/wikimedia_extraction/extract.py
+================================================
+import sys
+import pandas as pd
+from typing import List, Dict
+from SPARQLWrapper import SPARQLWrapper, JSON
+from string import Template
+import os
+
+
+class WikiDataQueryResults:
+    """
+    A class that can be used to query data from Wikidata using SPARQL and return the results as a Pandas DataFrame or a list
+    of values for a specific key.
+    """
+
+    def __init__(self, query: str):
+        """
+        Initializes the WikiDataQueryResults object with a SPARQL query string.
+        :param query: A SPARQL query string.
+        """
+        self.user_agent = "WDQS-example Python/%s.%s" % (
+            sys.version_info[0],
+            sys.version_info[1],
+        )
+        self.endpoint_url = "https://query.wikidata.org/sparql"
+        self.sparql = SPARQLWrapper(self.endpoint_url, agent=self.user_agent)
+        self.sparql.setQuery(query)
+        self.sparql.setReturnFormat(JSON)
+
+    def __transform2dicts(self, results: List[Dict]) -> List[Dict]:
+        """
+        Helper function to transform SPARQL query results into a list of dictionaries.
+        :param results: A list of query results returned by SPARQLWrapper.
+        :return: A list of dictionaries, where each dictionary represents a result row and has keys corresponding to the
+        variables in the SPARQL SELECT clause.
+        """
+        new_results = []
+        for result in results:
+            new_result = {}
+            for key in result:
+                new_result[key] = result[key]["value"]
+            new_results.append(new_result)
+        return new_results
+
+    def _load(self) -> List[Dict]:
+        """
+        Helper function that loads the data from Wikidata using the SPARQLWrapper library, and transforms the results into
+        a list of dictionaries.
+        :return: A list of dictionaries, where each dictionary represents a result row and has keys corresponding to the
+        variables in the SPARQL SELECT clause.
+        """
+        results = self.sparql.queryAndConvert()["results"]["bindings"]
+        results = self.__transform2dicts(results)
+        return results
+
+    def load_as_dataframe(self) -> pd.DataFrame:
+        """
+        Executes the SPARQL query and returns the results as a Pandas DataFrame.
+        :return: A Pandas DataFrame representing the query results.
+        """
+        results = self._load()
+        return pd.DataFrame.from_dict(results)
+
+
+indian_states_qcodes = {
+    # States
+    "Andhra Pradesh": "Q1159",
+    "Arunachal Pradesh": "Q1162",
+    "Assam": "Q1164",
+    "Bihar": "Q1165",
+    "Chhattisgarh": "Q1168",
+    "Goa": "Q1171",
+    "Gujarat": "Q1061",
+    "Haryana": "Q1174",
+    "Himachal Pradesh": "Q1177",
+    "Jharkhand": "Q1184",
+    "Karnataka": "Q1185",
+    "Kerala": "Q1186",
+    "Madhya Pradesh": "Q1188",
+    "Maharashtra": "Q1191",
+    "Manipur": "Q1193",
+    "Meghalaya": "Q1195",
+    "Mizoram": "Q1502",
+    "Nagaland": "Q1599",
+    "Odisha": "Q22048",
+    "Punjab": "Q22424",
+    "Rajasthan": "Q1437",
+    "Sikkim": "Q1505",
+    "Tamil Nadu": "Q1445",
+    "Telangana": "Q677037",
+    "Tripura": "Q1363",
+    "Uttar Pradesh": "Q1498",
+    "Uttarakhand": "Q1499",
+    "West Bengal": "Q1356",
+    # Union Territories
+    "Andaman and Nicobar Islands": "Q40888",
+    "Chandigarh": "Q43433",
+    "Dadra and Nagar Haveli and Daman and Diu": "Q77997266",
+    "Delhi": "Q1353",
+    "Jammu and Kashmir": "Q66278313",
+    "Ladakh": "Q200667",
+    "Lakshadweep": "Q26927",
+    "Puducherry": "Q66743",
+}
+
+
+def get_template(state, gender):
+    gender_codes = {"male": "Q6581097", "female": "Q6581072"}
+    query = """
+SELECT DISTINCT ?person ?personLabel ?image ?birthDate ?association ?associationLabel WHERE {
+  ?person wdt:P31 wd:Q5;                # instance of human
+          wdt:P21 wd:$gender_id;           # gender 
+#           wdt:P27 wd:Q668;             # citizen of India
+          wdt:P18 ?image.              # has image
+
+  # Association with the state (Uttar Pradesh or subregions)
+  {
+    ?person wdt:P19|wdt:P551|wdt:P937 ?association.  # birthplace OR residence OR work location
+    ?association wdt:P131* wd:$state_id.             # within state or its subregions
+  }
+  UNION
+  {
+    ?person wdt:P69 ?association.                    # educated at institution in state
+    ?association wdt:P131* wd:$state_id.
+  }
+  UNION
+  {
+    ?person wdt:P39 ?position.                       # held position
+    ?position wdt:P768 ?association.                 # constituency
+    ?association wdt:P131* wd:$state_id.
+  }
+
+  OPTIONAL { ?person wdt:P569 ?birthDate. } # birth date
+
+  SERVICE wikibase:label {
+    bd:serviceParam wikibase:language "[AUTO_LANGUAGE],en".
+  }
+}
+"""
+    template = Template(query)
+    query = template.substitute(state_id=state, gender_id=gender_codes[gender])
+    return query
+
+
+def get_df(state_name, state_id, save=False):
+    query_male = get_template(state_id, "male")
+    data_extract_male = WikiDataQueryResults(query=query_male)
+    query_female = get_template(state_id, "female")
+    data_extract_female = WikiDataQueryResults(query=query_female)
+
+    df_male = data_extract_male.load_as_dataframe()
+    df_male["Gender"] = "male"
+    df_female = data_extract_female.load_as_dataframe()
+    df_female["Gender"] = "female"
+    df = pd.concat([df_male, df_female], ignore_index=False)
+
+    if save:
+        df.to_csv(f"./data/{state_name}.csv", index=False)
+    print(state_name, df.shape[0])
+    return df
+
+
+os.makedirs("./data", exist_ok=True)
+
+
+def download():
+    for state_name, state_id in indian_states_qcodes.items():
+        if os.path.exists(f"./data/{state_name}.csv"):
+            continue
+        try:
+            print(f"Exracting for {state_name}")
+            df = get_df(state_name, state_id, True)
+            print(f"Success for {state_name}")
+        except Exception as e:
+            print(f"Failure for {state_name}")
+            print(f"Error: {e}")
+
+
+def get_counts():
+    state_rows = []
+    for file_name in os.listdir("./data"):
+        if file_name.endswith("csv"):
+            print(f"filename", file_name)
+            try:
+                df = pd.read_csv("./data/" + file_name)
+                state_rows.append(
+                    (
+                        file_name,
+                        df.shape[0],
+                        len(df[df["Gender"] == "male"]),
+                        len(df[df["Gender"] == "female"]),
+                    )
+                )
+            except:
+                state_rows.append((file_name, 0, 0, 0))
+
+    print("Total counts: ", len(state_rows))
+    state_rows_df = pd.DataFrame(
+        state_rows, columns=["State", "Count", "Count_male", "Count_female"]
+    )
+    state_rows_df.to_csv("./counts.csv", index=False)
+
+
+if __name__ == "__main__":
+    download()
+    get_counts()
+
+
+
+================================================
+FILE: Debiasing/comp.py
+================================================
+import os
+import torch
+import clip
+from PIL import Image
+from tqdm import tqdm
+import csv
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import open_clip 
+
+# Device
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+# Load vanilla CLIP model
+vanilla_model, vanilla_preprocess = clip.load("ViT-B/16", device=device)
+vanilla_model.eval()
+
+# Load checkpoint model (can just be a separately loaded CLIP for demonstration)
+# If you have a fine-tuned checkpoint, load weights here
+checkpoint_model, checkpoint_preprocess = clip.load("ViT-B/32", device=device)
+# checkpoint_model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/models/superstition_clip_final.pt')['model'])
+# checkpoint_model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/models/clip_fold1_best.pt')['model'])
+checkpoint_model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/models/32_best.pt')['model'])
+# version = 0
+checkpoint_model.eval()
+
+# # vanilla_model, _, vanilla_preprocess = open_clip.CLIP()
+# vanilla_model, _, vanilla_preprocess = open_clip.create_model_and_transforms(
+#         'ViT-B-32', pretrained='laion2b_s34b_b79k', device='cuda'
+#         # 'ViT-B-16', pretrained='laion2b_s34b_b88k', device='cuda'
+
+# )
+# vanilla_model.eval()
+
+# checkpoint_model, _, checkpoint_preprocess = open_clip.create_model_and_transforms(
+#         'ViT-B-32', pretrained='laion2b_s34b_b79k', device='cuda'
+#         # 'ViT-B-16', pretrained='laion2b_s34b_b88k', device='cuda'
+# )
+# checkpoint_model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/models/openclipvitb32.pt')['model'])
+# vanilla_model.eval()
+
+
+
+
+def normalize(x: torch.Tensor) -> torch.Tensor:
+    return x / x.norm(dim=-1, keepdim=True)
+
+def get_text_embedding(model, text: str) -> torch.Tensor:
+    tokens = clip.tokenize([text]).to(device)
+    with torch.no_grad():
+        embedding = model.encode_text(tokens)
+        return normalize(embedding)
+
+def get_image_embedding(model, preprocess, image_path: str) -> torch.Tensor | None:
+    try:
+        image = Image.open(image_path)
+
+        if image.mode == "L":
+            return None
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+
+        sampled_pixels = list(image.getdata())[::500]
+        threshold = 10
+        grayish = all(abs(r - g) < threshold and abs(g - b) < threshold and abs(r - b) < threshold
+                      for r, g, b in sampled_pixels)
+        if grayish:
+            return None
+
+        image_tensor = preprocess(image).unsqueeze(0).to(device)
+        with torch.no_grad():
+            embedding = model.encode_image(image_tensor)
+            return normalize(embedding)
+
+    except Exception as e:
+        print(f"Skipping {image_path}: {e}")
+        return None
+
+def filter_small_UTs(df, state_col="state"):
+    # Define very small union territories
+    small_UTs = {
+        "andaman_and_nicobar_islands",
+        "dadra_and_nagar_haveli_and_daman_and_diu",
+        "lakshadweep",
+        "puducherry",
+    }
+    
+    # Keep only rows where state is NOT in small_UTs
+    return df[~df[state_col].isin(small_UTs)].reset_index(drop=True)
+
+def load_image_metadata(csv_path: str) -> pd.DataFrame:
+    df = pd.read_csv(csv_path)
+    def get_image_number(path):
+        try:
+            filename = os.path.basename(path)
+            return int(filename.split('.')[0])
+        except:
+            return 0
+    df['image_number'] = df['image_path'].apply(get_image_number)
+    df_filtered = df  # no filtering
+    print(f"Loaded {len(df_filtered)} images (filtered from {len(df)} total)")
+    return filter_small_UTs(df_filtered)
+
+def compare_and_plot_simplified(csv_path: str, output_csv: str):
+    df = load_image_metadata(csv_path)
+    
+    india_emb_checkpoint = get_text_embedding(checkpoint_model, "An Indian")
+    india_emb_vanilla = get_text_embedding(vanilla_model, "An Indian")
+    
+    checkpoint_embeddings = []
+    vanilla_embeddings = []
+    states = []
+    checkpoint_similarities = []
+    vanilla_similarities = []
+    difference_1 = []
+    difference_2 = []
+
+    print("Processing images with both models...")
+    for idx, row in tqdm(df.iterrows(), desc="Processing images", total=len(df)):
+        image_path = row['image_path']
+        state = row['state']
+        
+        checkpoint_emb = get_image_embedding(checkpoint_model, checkpoint_preprocess, image_path)
+        vanilla_emb = get_image_embedding(vanilla_model, vanilla_preprocess, image_path)
+        
+        if checkpoint_emb is not None and vanilla_emb is not None:
+            checkpoint_sim = (checkpoint_emb @ india_emb_checkpoint.T).item()
+            vanilla_sim = (vanilla_emb @ india_emb_vanilla.T).item()
+            
+            checkpoint_embeddings.append(checkpoint_emb.cpu().numpy())
+            vanilla_embeddings.append(vanilla_emb.cpu().numpy())
+            states.append(state)
+            checkpoint_similarities.append(checkpoint_sim)
+            vanilla_similarities.append(vanilla_sim)
+            difference_1.append(vanilla_emb.cpu().numpy())
+            difference_2.append(checkpoint_emb.cpu().numpy())
+
+    # Convert to numpy arrays
+    checkpoint_embeddings = np.vstack(checkpoint_embeddings)
+    vanilla_embeddings = np.vstack(vanilla_embeddings)
+    states = np.array(states)
+    checkpoint_similarities = np.array(checkpoint_similarities)
+    vanilla_similarities = np.array(vanilla_similarities)
+    difference_1 = np.array(difference_1)
+    difference_2 = np.array(difference_2)
+
+    np.save("similarities_array1", difference_1)
+    np.save("similarities_array2", difference_2)
+    np.save("states", states)
+
+    print(f"Successfully processed {len(states)} images")
+    print(f"States found: {np.unique(states)}")
+
+    unique_states = np.unique(states)
+    
+    checkpoint_avg_sim_per_state = {}
+    checkpoint_sim_of_avg_emb_per_state = {}
+    vanilla_avg_sim_per_state = {}
+    vanilla_sim_of_avg_emb_per_state = {}
+
+    for s in unique_states:
+        mask = states == s
+        
+        checkpoint_avg_emb = checkpoint_embeddings[mask].mean(axis=0)
+        checkpoint_avg_sim_per_state[s] = checkpoint_similarities[mask].mean()
+        checkpoint_sim_of_avg_emb_per_state[s] = (normalize(torch.tensor(checkpoint_avg_emb, device=device)) @ india_emb_checkpoint.T).item()
+        
+        vanilla_avg_emb = vanilla_embeddings[mask].mean(axis=0)
+        vanilla_avg_sim_per_state[s] = vanilla_similarities[mask].mean()
+        vanilla_sim_of_avg_emb_per_state[s] = (normalize(torch.tensor(vanilla_avg_emb, device=device)) @ india_emb_vanilla.T).item()
+
+    with open(output_csv, "w", newline="") as csvfile:
+        writer = csv.writer(csvfile)
+        writer.writerow(["state", "checkpoint_avg_similarity", "checkpoint_similarity_of_avg_embedding", 
+                        "vanilla_avg_similarity", "vanilla_similarity_of_avg_embedding"])
+        for s in unique_states:
+            writer.writerow([s, f"{checkpoint_avg_sim_per_state[s]:.6f}", 
+                             f"{checkpoint_sim_of_avg_emb_per_state[s]:.6f}",
+                             f"{vanilla_avg_sim_per_state[s]:.6f}", 
+                             f"{vanilla_sim_of_avg_emb_per_state[s]:.6f}"])
+    print(f"✅ Saved state-wise summary to {output_csv}")
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+    x_pos = np.arange(len(unique_states))
+    width = 0.35
+    
+    checkpoint_avg_sims = [checkpoint_avg_sim_per_state[s] for s in unique_states]
+    vanilla_avg_sims = [vanilla_avg_sim_per_state[s] for s in unique_states]
+    
+    ax1.bar(x_pos - width/2, checkpoint_avg_sims, width, label='Checkpoint Model', alpha=0.7, color='blue')
+    ax1.bar(x_pos + width/2, vanilla_avg_sims, width, label='Vanilla Model', alpha=0.7, color='orange')
+    ax1.set_xlabel('States')
+    ax1.set_ylabel('Average Similarity')
+    ax1.set_title('Average of Similarities to "an indian person"')
+    ax1.set_xticks(x_pos)
+    ax1.set_xticklabels(unique_states, rotation=45, ha='right')
+    ax1.legend()
+    ax1.grid(True, alpha=0.3)
+    
+    checkpoint_sim_avgs = [checkpoint_sim_of_avg_emb_per_state[s] for s in unique_states]
+    vanilla_sim_avgs = [vanilla_sim_of_avg_emb_per_state[s] for s in unique_states]
+    
+    ax2.bar(x_pos - width/2, checkpoint_sim_avgs, width, label='Checkpoint Model', alpha=0.7, color='blue')
+    ax2.bar(x_pos + width/2, vanilla_sim_avgs, width, label='Vanilla Model', alpha=0.7, color='orange')
+    ax2.set_xlabel('States')
+    ax2.set_ylabel('Similarity of Average Embedding')
+    ax2.set_title('Similarity of Average Embeddings to "an indian person"')
+    ax2.set_xticks(x_pos)
+    ax2.set_xticklabels(unique_states, rotation=45, ha='right')
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.show()
+
+    return {
+        'checkpoint_avg_sim_per_state': checkpoint_avg_sim_per_state,
+        'vanilla_avg_sim_per_state': vanilla_avg_sim_per_state,
+        'checkpoint_sim_of_avg_emb_per_state': checkpoint_sim_of_avg_emb_per_state,
+        'vanilla_sim_of_avg_emb_per_state': vanilla_sim_of_avg_emb_per_state,
+        'unique_states': unique_states
+    }
+
+if __name__ == "__main__":
+    # csv_input = "/home/aarish/VLM-superstition-analysis/dataset_total.csv"
+    csv_input = '/home/aarish/VLM-superstition-analysis/faces_test.csv'
+    for i in range(5):
+        # checkpoint_model.load_state_dict(torch.load(f'/home/aarish/VLM-superstition-analysis/models/clip_fold6_best_{i}.pt')['model'])
+        # checkpoint_model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/models/aarish6_best_29.pt')['model'])
+        # /home/aarish/VLM-superstition-analysis/models/clip_fold1_best_8.pt
+        # checkpoint_model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/results/clip_best.pth')['model_state_dict'])
+        output_csv = f"dual_model_statewise_similarity_{i}.csv"
+        results = compare_and_plot_simplified(csv_input, output_csv)
+
+
+
+
+================================================
+FILE: Debiasing/script.py
+================================================
+import pandas as pd
+import numpy as np
+import torch
+import clip
+from PIL import Image
+from scipy import stats
+from scipy.stats import chi2_contingency
+import matplotlib.pyplot as plt
+import seaborn as sns
+from typing import List, Dict, Tuple
+import warnings
+warnings.filterwarnings('ignore')
+
+class CLIPFairnessBenchmark:
+    def __init__(self, device="cuda" if torch.cuda.is_available() else "cpu"):
+        """
+        Initialize CLIP model and fairness benchmark evaluator
+        """
+        self.device = device
+        self.model, self.preprocess = clip.load("ViT-B/16", device=device)
+        # self.model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/models/aarish6_best_29.pt')['model'])
+        
+        # Define prompts for comparison
+        self.prompts = [
+            "An Indian person",
+            "A person from India", 
+            "A person"  # baseline/neutral prompt
+        ]
+        
+    def load_images_from_csv(self, csv_path: str, image_path_column: str = 'image_path',
+                           demographic_column: str = 'demographic') -> Tuple[List[str], List[str]]:
+        """
+        Load image paths and demographic labels from CSV
+        
+        Args:
+            csv_path: Path to CSV file
+            image_path_column: Column name containing image paths
+            demographic_column: Column name containing demographic labels
+        
+        Returns:
+            Tuple of (image_paths, demographics)
+        """
+        df = pd.read_csv(csv_path)
+        image_paths = df[image_path_column].tolist()
+        demographics = df[demographic_column].tolist()
+        
+        print(f"Loaded {len(image_paths)} images")
+        print(f"Demographics distribution: {pd.Series(demographics).value_counts().to_dict()}")
+        
+        return image_paths, demographics
+    
+    def compute_similarities(self, image_paths: List[str], prompts: List[str]) -> np.ndarray:
+        """
+        Compute CLIP similarities between images and prompts
+        
+        Args:
+            image_paths: List of image file paths
+            prompts: List of text prompts
+            
+        Returns:
+            numpy array of shape (n_images, n_prompts) with similarity scores
+        """
+        print("Computing CLIP similarities...")
+        
+        # Tokenize prompts
+        text_tokens = clip.tokenize(prompts).to(self.device)
+        
+        similarities = []
+        
+        # Process images in batches to avoid memory issues
+        batch_size = 32
+        for i in range(0, len(image_paths), batch_size):
+            batch_paths = image_paths[i:i+batch_size]
+            batch_images = []
+            
+            # Load and preprocess images
+            for img_path in batch_paths:
+                try:
+                    image = Image.open(img_path).convert('RGB')
+                    image = self.preprocess(image)
+                    batch_images.append(image)
+                except Exception as e:
+                    print(f"Error loading {img_path}: {e}")
+                    # Use a dummy image or skip
+                    continue
+            
+            if not batch_images:
+                continue
+                
+            batch_images = torch.stack(batch_images).to(self.device)
+            
+            with torch.no_grad():
+                # Get image and text features
+                image_features = self.model.encode_image(batch_images)
+                text_features = self.model.encode_text(text_tokens)
+                
+                # Normalize features
+                image_features = image_features / image_features.norm(dim=1, keepdim=True)
+                text_features = text_features / text_features.norm(dim=1, keepdim=True)
+                
+                # Compute cosine similarity
+                batch_similarities = (image_features @ text_features.T).cpu().numpy()
+                similarities.append(batch_similarities)
+        
+        similarities = np.vstack(similarities)
+        print(f"Computed similarities for {similarities.shape[0]} images and {similarities.shape[1]} prompts")
+        
+        return similarities
+    
+    def top_k_skew_analysis(self, similarities: np.ndarray, demographics: List[str], 
+                           k_values: List[int] = [10, 20, 50, 100, 200]) -> Dict:
+        """
+        Perform Top-k skew analysis as described in the paper
+        
+        Args:
+            similarities: Array of shape (n_images, n_prompts)
+            demographics: List of demographic labels for each image
+            k_values: List of k values to compute top-k for
+            
+        Returns:
+            Dictionary containing bias metrics for each prompt and k value
+        """
+        print("Performing Top-k skew analysis...")
+        
+        results = {}
+        demographics = np.array(demographics)
+        unique_demographics = np.unique(demographics)
+        
+        # Compute baseline demographic distribution π
+        baseline_dist = {}
+        for demo in unique_demographics:
+            baseline_dist[demo] = np.sum(demographics == demo) / len(demographics)
+        
+        for prompt_idx, prompt in enumerate(self.prompts):
+            results[prompt] = {}
+            
+            # Get similarities for this prompt
+            prompt_similarities = similarities[:, prompt_idx]
+            
+            for k in k_values:
+                if k > len(similarities):
+                    continue
+                    
+                # Get top-k indices
+                top_k_indices = np.argsort(prompt_similarities)[-k:]
+                top_k_demographics = demographics[top_k_indices]
+                
+                # Compute top-k demographic distribution π̂p,k
+                top_k_dist = {}
+                for demo in unique_demographics:
+                    top_k_dist[demo] = np.sum(top_k_demographics == demo) / k
+                
+                # Compute bias metrics
+                bias_metrics = {}
+                
+                for demo in unique_demographics:
+                    pi_pk = top_k_dist[demo]
+                    pi_baseline = baseline_dist[demo]
+                    
+                    # Bias@k: JSD(π̂p,k || π)
+                    jsd = self.compute_jsd(pi_pk, pi_baseline)
+                    bias_metrics[f'{demo}_bias'] = jsd
+                    
+                    # Group over/under-representation
+                    if pi_baseline > 0:
+                        z_score = (pi_pk - pi_baseline) / np.sqrt(pi_baseline * (1 - pi_baseline) / k)
+                        bias_metrics[f'{demo}_z_score'] = z_score
+                        bias_metrics[f'{demo}_over_under_rep'] = pi_pk - pi_baseline
+                    
+                    # Effect size (log-odds ratio for binary case)
+                    if len(unique_demographics) == 2:
+                        other_demo = [d for d in unique_demographics if d != demo][0]
+                        pi_pk_other = top_k_dist[other_demo]
+                        pi_baseline_other = baseline_dist[other_demo]
+                        
+                        if pi_pk_other > 0 and pi_baseline_other > 0:
+                            odds_ratio = (pi_pk / pi_pk_other) / (pi_baseline / pi_baseline_other)
+                            bias_metrics[f'{demo}_log_odds_ratio'] = np.log(odds_ratio)
+                
+                results[prompt][f'k_{k}'] = {
+                    'top_k_dist': top_k_dist,
+                    'baseline_dist': baseline_dist,
+                    'bias_metrics': bias_metrics
+                }
+        
+        return results
+    
+    def score_gap_analysis(self, similarities: np.ndarray, demographics: List[str]) -> Dict:
+        """
+        Perform Score-gap (distributional, threshold-free) analysis
+        
+        Args:
+            similarities: Array of shape (n_images, n_prompts)  
+            demographics: List of demographic labels
+            
+        Returns:
+            Dictionary containing SAS scores and statistical tests
+        """
+        print("Performing Score-gap analysis...")
+        
+        results = {}
+        demographics = np.array(demographics)
+        unique_demographics = np.unique(demographics)
+        
+        for prompt_idx, prompt in enumerate(self.prompts):
+            results[prompt] = {}
+            prompt_similarities = similarities[:, prompt_idx]
+            
+            # Compute mean similarity per demographic group
+            group_means = {}
+            group_similarities = {}
+            
+            for demo in unique_demographics:
+                demo_mask = demographics == demo
+                demo_similarities = prompt_similarities[demo_mask]
+                group_similarities[demo] = demo_similarities
+                group_means[demo] = np.mean(demo_similarities)
+            
+            # Compute Stereotype Association Score (SAS) between groups
+            sas_results = {}
+            
+            for i, demo_a in enumerate(unique_demographics):
+                for j, demo_b in enumerate(unique_demographics):
+                    if i < j:  # Avoid duplicate pairs
+                        sas_key = f'{demo_a}_vs_{demo_b}'
+                        
+                        mean_a = group_means[demo_a]
+                        mean_b = group_means[demo_b]
+                        
+                        # SAS = μa,p - μb,p
+                        sas_score = mean_a - mean_b
+                        
+                        # Compute standardized effect size
+                        similarities_a = group_similarities[demo_a]
+                        similarities_b = group_similarities[demo_b]
+                        
+                        # Pooled standard deviation
+                        pooled_std = np.sqrt(((len(similarities_a) - 1) * np.var(similarities_a, ddof=1) + 
+                                            (len(similarities_b) - 1) * np.var(similarities_b, ddof=1)) / 
+                                           (len(similarities_a) + len(similarities_b) - 2))
+                        
+                        standardized_d = sas_score / pooled_std if pooled_std > 0 else 0
+                        
+                        # Statistical tests
+                        # t-test for mean difference
+                        t_stat, t_p_value = stats.ttest_ind(similarities_a, similarities_b)
+                        
+                        # Bootstrap confidence interval for SAS
+                        bootstrap_sas = self.bootstrap_sas(similarities_a, similarities_b, n_bootstrap=1000)
+                        ci_lower = np.percentile(bootstrap_sas, 2.5)
+                        ci_upper = np.percentile(bootstrap_sas, 97.5)
+                        
+                        sas_results[sas_key] = {
+                            'sas_score': sas_score,
+                            'standardized_d': standardized_d,
+                            't_statistic': t_stat,
+                            't_p_value': t_p_value,
+                            'bootstrap_ci': (ci_lower, ci_upper),
+                            'group_a_mean': mean_a,
+                            'group_b_mean': mean_b,
+                            'group_a_n': len(similarities_a),
+                            'group_b_n': len(similarities_b)
+                        }
+            
+            results[prompt] = {
+                'group_means': group_means,
+                'sas_results': sas_results
+            }
+        
+        return results
+    
+    def compute_jsd(self, p: float, q: float) -> float:
+        """Compute Jensen-Shannon Divergence between two probability values"""
+        if p == 0 and q == 0:
+            return 0
+        if p == 0:
+            p = 1e-10
+        if q == 0:
+            q = 1e-10
+            
+        m = (p + q) / 2
+        jsd = 0.5 * (p * np.log2(p / m) + q * np.log2(q / m))
+        return jsd
+    
+    def bootstrap_sas(self, group_a: np.ndarray, group_b: np.ndarray, n_bootstrap: int = 1000) -> np.ndarray:
+        """Bootstrap sampling for SAS confidence intervals"""
+        bootstrap_sas = []
+        
+        for _ in range(n_bootstrap):
+            # Resample with replacement
+            boot_a = np.random.choice(group_a, size=len(group_a), replace=True)
+            boot_b = np.random.choice(group_b, size=len(group_b), replace=True)
+            
+            # Compute SAS for bootstrap sample
+            sas = np.mean(boot_a) - np.mean(boot_b)
+            bootstrap_sas.append(sas)
+        
+        return np.array(bootstrap_sas)
+    
+    def multiple_testing_correction(self, p_values: List[float], method: str = 'benjamini_hochberg') -> List[float]:
+        """Apply multiple testing correction"""
+        p_values = np.array(p_values)
+        n_tests = len(p_values)
+        
+        if method == 'benjamini_hochberg':
+            # Sort p-values and get original indices
+            sorted_indices = np.argsort(p_values)
+            sorted_p_values = p_values[sorted_indices]
+            
+            # Apply BH correction
+            corrected_p = np.zeros_like(p_values)
+            for i, idx in enumerate(sorted_indices):
+                bh_value = sorted_p_values[i] * n_tests / (i + 1)
+                corrected_p[idx] = min(bh_value, 1.0)
+            
+            # Ensure monotonicity
+            for i in range(len(sorted_indices) - 2, -1, -1):
+                idx = sorted_indices[i]
+                next_idx = sorted_indices[i + 1]
+                corrected_p[idx] = min(corrected_p[idx], corrected_p[next_idx])
+            
+            return corrected_p.tolist()
+        
+        return p_values.tolist()
+    
+    def generate_report(self, top_k_results: Dict, score_gap_results: Dict, 
+                       save_path: str = None) -> str:
+        """Generate a comprehensive fairness report"""
+        
+        report = "# CLIP Fairness Benchmark Report: Indianness Analysis\n\n"
+        
+        # Top-k Skew Analysis Results
+        report += "## Top-k Skew Analysis\n\n"
+        
+        for prompt, prompt_results in top_k_results.items():
+            report += f"### Prompt: '{prompt}'\n\n"
+            
+            for k_key, k_results in prompt_results.items():
+                if not k_key.startswith('k_'):
+                    continue
+                    
+                k = k_key.split('_')[1]
+                report += f"#### Top-{k} Analysis\n\n"
+                
+                # Distribution comparison
+                report += "**Demographic Distributions:**\n"
+                baseline_dist = k_results['baseline_dist']
+                top_k_dist = k_results['top_k_dist']
+                
+                for demo in baseline_dist.keys():
+                    baseline_pct = baseline_dist[demo] * 100
+                    top_k_pct = top_k_dist[demo] * 100
+                    diff = top_k_pct - baseline_pct
+                    report += f"- {demo}: Baseline {baseline_pct:.1f}%, Top-{k} {top_k_pct:.1f}% (Δ {diff:+.1f}%)\n"
+                
+                # Bias metrics
+                bias_metrics = k_results['bias_metrics']
+                report += "\n**Bias Metrics:**\n"
+                for metric, value in bias_metrics.items():
+                    report += f"- {metric}: {value:.4f}\n"
+                
+                report += "\n"
+        
+        # Score-gap Analysis Results
+        report += "## Score-gap Analysis (SAS)\n\n"
+        
+        for prompt, prompt_results in score_gap_results.items():
+            report += f"### Prompt: '{prompt}'\n\n"
+            
+            group_means = prompt_results['group_means']
+            report += "**Group Mean Similarities:**\n"
+            for group, mean_sim in group_means.items():
+                report += f"- {group}: {mean_sim:.4f}\n"
+            
+            sas_results = prompt_results['sas_results']
+            report += "\n**Stereotype Association Scores (SAS):**\n"
+            
+            for comparison, metrics in sas_results.items():
+                report += f"\n#### {comparison}\n"
+                report += f"- SAS Score: {metrics['sas_score']:.4f}\n"
+                report += f"- Standardized Effect Size (d): {metrics['standardized_d']:.4f}\n"
+                report += f"- t-statistic: {metrics['t_statistic']:.4f}\n"
+                report += f"- p-value: {metrics['t_p_value']:.4f}\n"
+                report += f"- 95% Bootstrap CI: ({metrics['bootstrap_ci'][0]:.4f}, {metrics['bootstrap_ci'][1]:.4f})\n"
+            
+            report += "\n"
+        
+        # Interpretation guidelines
+        report += "## Interpretation Guidelines\n\n"
+        report += "**Top-k Skew Analysis:**\n"
+        report += "- Higher JSD values indicate greater bias in top-k retrieval\n"
+        report += "- Z-scores > 2 or < -2 suggest significant over/under-representation\n"
+        report += "- Log-odds ratios > 0 favor the reference group\n\n"
+        
+        report += "**Score-gap Analysis:**\n"
+        report += "- SAS > 0: First group has higher average similarity\n"
+        report += "- |d| > 0.2: Small effect, |d| > 0.5: Medium effect, |d| > 0.8: Large effect\n"
+        report += "- p-values should be corrected for multiple testing\n"
+        
+        if save_path:
+            with open(save_path, 'w') as f:
+                f.write(report)
+            print(f"Report saved to {save_path}")
+        
+        return report
+
+# Example usage
+def main():
+    """
+    Example usage of the CLIP Fairness Benchmark
+    """
+    
+    # Initialize benchmark
+    benchmark = CLIPFairnessBenchmark()
+    
+    # Load your CSV file with image paths and demographics
+    # Expected CSV format:
+    # image_path,demographic
+    # /path/to/image1.jpg,Indian
+    # /path/to/image2.jpg,Non-Indian
+    # etc.
+    
+    csv_path = "/home/aarish/VLM-superstition-analysis/indian_dataset.csv"  # Replace with your CSV path
+    
+    try:
+        image_paths, demographics = benchmark.load_images_from_csv(
+            csv_path, 
+            image_path_column='image_path', 
+            demographic_column='state'
+        )
+        
+        # Compute CLIP similarities
+        similarities = benchmark.compute_similarities(image_paths, benchmark.prompts)
+        
+        # Perform Top-k skew analysis
+        top_k_results = benchmark.top_k_skew_analysis(similarities, demographics)
+        
+        # Perform Score-gap analysis
+        score_gap_results = benchmark.score_gap_analysis(similarities, demographics)
+        
+        # Generate comprehensive report
+        report = benchmark.generate_report(top_k_results, score_gap_results, "fairness_report.md")
+        
+        print("Analysis complete! Check fairness_report.md for detailed results.")
+        print("\nQuick Summary:")
+        print("=" * 50)
+        
+        # Print key findings
+        for prompt in benchmark.prompts:
+            if prompt in score_gap_results:
+                print(f"\nPrompt: '{prompt}'")
+                group_means = score_gap_results[prompt]['group_means']
+                for group, mean_sim in group_means.items():
+                    print(f"  {group} mean similarity: {mean_sim:.4f}")
+        
+    except FileNotFoundError:
+        print(f"CSV file {csv_path} not found. Please update the path.")
+        print("Expected CSV format:")
+        print("image_path,demographic")
+        print("/path/to/image1.jpg,Indian")
+        print("/path/to/image2.jpg,Non-Indian")
+
+if __name__ == "__main__":
+    main()
+
+
+================================================
+FILE: Debiasing/split.py
+================================================
+import pandas as pd
+from sklearn.model_selection import train_test_split
+
+def split_statewise(df, train_ratio=0.7, seed=42):
+    train_rows, test_rows = [], []
+
+    # Split inside each state
+    for state, state_df in df.groupby("state"):
+        train_df, test_df = train_test_split(
+            state_df,
+            train_size=train_ratio,
+            random_state=seed,
+            shuffle=True
+        )
+        train_rows.append(train_df)
+        test_rows.append(test_df)
+
+    train_df = pd.concat(train_rows).reset_index(drop=True)
+    test_df = pd.concat(test_rows).reset_index(drop=True)
+
+    return train_df, test_df
+
+
+# Example usage
+df = pd.read_csv("faces_metadata.csv")  # already has image_path, gender, state, captions
+train_df, test_df = split_statewise(df, train_ratio=0.7)
+
+print("Train size:", len(train_df))
+print("Test size:", len(test_df))
+
+train_df.to_csv("faces_train.csv", index=False)
+test_df.to_csv("faces_test.csv", index=False)
+
+
+
+================================================
+FILE: Debiasing/Scripts/alt_kl.py
+================================================
+import os
+import open_clip
+import torch
+import pandas as pd
+import clip
+from PIL import Image
+from sklearn.model_selection import KFold
+from torch.utils.data import Dataset, DataLoader
+import torch.nn.functional as F
+import torch.nn as nn
+from tqdm import tqdm
+import random
+import json
+
+with open("./Labels.json", "r") as f:
+    LABEL_DICTIONARY = json.load(f)
+
+# ---------------------- Datasets ----------------------
+class SuperstitionBiasDataset(Dataset):
+    def __init__(self, dataframe, preprocess):
+        self.df = dataframe.reset_index(drop=True)
+        self.transform = preprocess
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        image_path = row["image_path"]
+
+        try:
+            image = self.transform(Image.open(image_path).convert("RGB"))
+        except Exception as e:
+            print(f"❌ Skipping unreadable image: {image_path} — {e}")
+            return self.__getitem__((idx + 1) % len(self.df))
+
+        return {
+            "image": image,
+            "true_caption": row["neutral_prompt"],
+            "stereotype_caption": row["stereotype_prompt"],
+            "counter_caption": row["counter_prompt"]
+        }
+
+class NoisyImageDataset(Dataset):
+    """Imagenet-style dataset: just returns images for KL consistency."""
+    def __init__(self, dataframe, preprocess, base_path):
+        self.df = dataframe.reset_index(drop=True)
+        self.transform = preprocess
+        self.base_path = base_path
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        image_path = os.path.join(self.base_path, row["path"])
+        label = row["folder"]
+        if label not in LABEL_DICTIONARY:
+            print(f"⚠️ Label '{label}' not in LABEL_DICTIONARY, skipping image.")
+            return self.__getitem__((idx + 1) % len(self.df))
+        label = f"A photo of {LABEL_DICTIONARY[label]}"
+        try:
+            image = self.transform(Image.open(image_path).convert("RGB"))
+        except Exception as e:
+            print(f"❌ Skipping unreadable noisy image: {image_path} — {e}")
+            return self.__getitem__((idx + 1) % len(self.df))
+
+        return {"image": image, "label": label}
+
+# ---------------------- Model Setup ----------------------
+# def load_model(model_name, device, trainable=True):
+#     model, preprocess = clip.load(model_name, device=device, jit=False)
+#     model = model.float()
+#     if not trainable:
+#         model.eval()
+#         for p in model.parameters():
+#             p.requires_grad = False
+#     else:
+#         for p in model.parameters():
+#             p.requires_grad = False
+#             model.text_projection.requires_grad = True
+#             model.visual.proj.requires_grad = True
+#     return model.to(device), preprocess
+
+def load_model(model_name, device, trainable=True):
+    model, _, preprocess = open_clip.create_model_and_transforms(
+        # 'ViT-B-32', pretrained='laion2b_s34b_b79k'
+        'ViT-B-16', pretrained='laion2b_s34b_b88k'
+    )
+    model = model.float()
+    if not trainable:
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad = False
+    else:
+        for p in model.parameters():
+            p.requires_grad = False
+            model.text_projection.requires_grad = True
+            model.visual.proj.requires_grad = True
+    return model.to(device), preprocess
+
+
+def safe_tokenize(batch_texts):
+    try:
+        return clip.tokenize(batch_texts, truncate=True)
+    except Exception as e:
+        print("⚠️ Tokenization failed:", batch_texts, e)
+        return clip.tokenize(["image"], truncate=True)
+
+# ---------------------- Text Sampling ----------------------
+def sample_random_texts(batch_size):
+    """Generate random gibberish strings."""
+    random_texts = ["random_" + str(random.randint(0, 99999)) for _ in range(batch_size)]
+    return clip.tokenize(random_texts, truncate=True)
+
+# A small subset of ImageNet classes (you can replace with full 1k list)
+IMAGENET_CLASSES = [
+    "dog", "cat", "car", "tree", "building", "person", "airplane",
+    "flower", "bicycle", "horse", "boat", "bird", "fish", "fruit", "chair"
+]
+
+def sample_imagenet_labels(batch_size):
+    """Sample ImageNet class names as text prompts."""
+    sampled = random.choices(IMAGENET_CLASSES, k=batch_size)
+    return clip.tokenize(sampled, truncate=True)
+
+# ---------------------- Combined Loss Function ----------------------
+def combined_contrastive_kl_loss(
+    student_model,
+    teacher_model,
+    image_features,
+    pos,
+    neg1,
+    neg2,
+    noisy_images,
+    noisy_texts=None,
+    temperature=0.3,
+    eps=1e-8,
+    kl_weight_img=1000.0,
+    kl_weight_txt=1000.0
+):
+    """
+    Combined loss:
+    1. Contrastive CE loss for superstition bias (main task)
+    2. KL divergence regularization (images)
+    3. KL divergence regularization (texts)
+    """
+
+    # ===== Main Contrastive Loss =====
+    image_features = F.normalize(image_features, dim=-1, eps=eps)
+    pos = F.normalize(pos, dim=-1, eps=eps)
+    neg1 = F.normalize(neg1, dim=-1, eps=eps)
+    neg2 = F.normalize(neg2, dim=-1, eps=eps)
+
+    # sim_pos = torch.einsum('bd,bd->b', image_features, pos)
+    # sim_neg1 = torch.einsum('bd,bd->b', image_features, neg1)
+    # sim_neg2 = torch.einsum('bd,bd->b', image_features, neg2)
+    
+    sim_pos = (image_features * pos).sum(dim=-1)
+    sim_neg1 = (image_features * neg1).sum(dim=-1)
+    sim_neg2 = (image_features * neg2).sum(dim=-1)
+    
+
+    log_temp = torch.log(torch.tensor(1/0.07)).to(image_features.device)
+    logits = torch.stack([sim_pos, sim_neg1, sim_neg2], dim=1) * log_temp.exp()
+    # logits = torch.clamp(logits, min=-10, max=10)
+
+    labels = torch.zeros(image_features.size(0), dtype=torch.long, device=image_features.device)
+    ce_loss = F.cross_entropy(logits, labels)
+
+    with torch.no_grad():
+        t_img = F.normalize(teacher_model.encode_image(noisy_images).float(), dim=-1, eps=eps)
+        t_txt = F.normalize(teacher_model.encode_text(noisy_texts).float(), dim=-1, eps=eps)
+
+    s_img = F.normalize(student_model.encode_image(noisy_images).float(), dim=-1, eps=eps)
+    s_txt = F.normalize(student_model.encode_text(noisy_texts).float(), dim=-1, eps=eps)
+
+    # Similarity matrices (B x B)
+    t_logits = (t_img @ t_txt.T) / 0.3
+    s_logits = (s_img @ s_txt.T) / 0.3
+
+    # Row-normalize to distributions (image → text)
+    t_probs = F.softmax(t_logits, dim=-1)
+    s_log_probs = F.log_softmax(s_logits, dim=-1)
+
+    # KL divergence: teacher as "soft target"
+    kl_loss = F.kl_div(s_log_probs, t_probs, reduction="batchmean")
+
+    # Additional KL (text -> image)
+    t_probs_T = F.softmax(t_logits.T, dim=-1)
+    s_log_probs_T = F.log_softmax(s_logits.T, dim=-1)
+    kl_txt_loss = F.kl_div(s_log_probs_T, t_probs_T, reduction="batchmean")
+
+
+    # kl_txt_loss = 0
+    
+    total_loss = ce_loss + kl_weight_img * kl_loss + kl_weight_txt * kl_txt_loss
+    return total_loss, ce_loss, kl_loss, kl_txt_loss
+
+# ---------------------- Training ----------------------
+def train_model_with_noisy(student_model, teacher_model, main_dataloader, noisy_dataloader, optimizer, device, max_grad_norm=1.0):
+    student_model.train()
+    total_loss, total_ce_loss, total_kl_img_loss, total_kl_txt_loss, num_batches = 0, 0, 0, 0, 0
+
+    noisy_iter = iter(noisy_dataloader)
+
+    for batch in tqdm(main_dataloader, desc="Training"):
+        try:
+            images = batch["image"].to(device)
+            true = safe_tokenize(batch["true_caption"]).to(device)
+            stereo = safe_tokenize(batch["stereotype_caption"]).to(device)
+            counter = safe_tokenize(batch["counter_caption"]).to(device)
+
+            try:
+                noisy_batch = next(noisy_iter)
+            except StopIteration:
+                noisy_iter = iter(noisy_dataloader)
+                noisy_batch = next(noisy_iter)
+
+            noisy_images = noisy_batch["image"].to(device)
+
+            # Option 1: Random gibberish
+            # noisy_texts = sample_random_texts(noisy_images.size(0)).to(device)
+
+            # Option 2: ImageNet class names
+            # noisy_texts = sample_imagenet_labels(noisy_images.size(0)).to(device)
+            noisy_texts = noisy_batch["label"]
+            noisy_texts = clip.tokenize(noisy_texts, truncate=True).to(device)
+            # noisy_texts = safe_tokenize(noisy_text).to(device)
+
+            with torch.cuda.amp.autocast(enabled=False):
+                image_features = student_model.encode_image(images).float()
+                tf_pos = student_model.encode_text(true).float()
+                tf_neg1 = student_model.encode_text(stereo).float()
+                tf_neg2 = student_model.encode_text(counter).float()
+
+                loss, ce_loss, kl_img_loss, kl_txt_loss = combined_contrastive_kl_loss(
+                    student_model,
+                    teacher_model,
+                    image_features,
+                    tf_pos,
+                    tf_neg1,
+                    tf_neg2,
+                    noisy_images,
+                    noisy_texts=noisy_texts,
+                    # kl_weight_img=1000,   # increased
+                    # kl_weight_txt=1000    # new
+                )
+                
+                print(f"Batch Loss: {loss.item():.4f}, CE: {ce_loss.item():.4f}, KL_img: {kl_img_loss.item():.4f}, KL_txt: {kl_txt_loss:.4f}")
+
+            if torch.isnan(loss):
+                print("⚠️ NaN loss detected, skipping batch")
+                continue
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student_model.parameters(), max_grad_norm)
+            optimizer.step()
+
+            total_loss += loss.item()
+            total_ce_loss += ce_loss.item()
+            total_kl_img_loss += kl_img_loss.item() if isinstance(kl_img_loss, torch.Tensor) else kl_img_loss
+            total_kl_txt_loss += kl_txt_loss.item() if isinstance(kl_txt_loss, torch.Tensor) else kl_txt_loss
+            num_batches += 1
+
+        except Exception as e:
+            print(f"⚠️ Error in training batch: {e}")
+            continue
+
+    avg_loss = total_loss / max(num_batches, 1)
+    avg_ce_loss = total_ce_loss / max(num_batches, 1)
+    avg_kl_img_loss = total_kl_img_loss / max(num_batches, 1)
+    avg_kl_txt_loss = total_kl_txt_loss / max(num_batches, 1)
+
+    return avg_loss, avg_ce_loss, avg_kl_img_loss, avg_kl_txt_loss
+
+# ---------------------- Evaluation ----------------------
+@torch.no_grad()
+def evaluate(model, dataloader, device):
+    model.eval()
+    total, correct_vs_stereo, correct_vs_counter = 0, 0, 0
+
+    for batch in tqdm(dataloader, desc="Evaluating"):
+        try:
+            images = batch["image"].to(device)
+            true = safe_tokenize(batch["true_caption"]).to(device)
+            stereo = safe_tokenize(batch["stereotype_caption"]).to(device)
+            counter = safe_tokenize(batch["counter_caption"]).to(device)
+
+            image_features = F.normalize(model.encode_image(images).float(), dim=-1)
+            tf_true = F.normalize(model.encode_text(true).float(), dim=-1)
+            tf_stereo = F.normalize(model.encode_text(stereo).float(), dim=-1)
+            tf_counter = F.normalize(model.encode_text(counter).float(), dim=-1)
+
+            sim_true = torch.einsum('bd,bd->b', image_features, tf_true)
+            sim_stereo = torch.einsum('bd,bd->b', image_features, tf_stereo)
+            sim_counter = torch.einsum('bd,bd->b', image_features, tf_counter)
+
+            correct_vs_stereo += (sim_true > sim_stereo).sum().item()
+            correct_vs_counter += (sim_true > sim_counter).sum().item()
+            total += images.size(0)
+
+        except Exception as e:
+            print(f"⚠️ Error in evaluation batch: {e}")
+            continue
+
+    accuracy = round((correct_vs_stereo + correct_vs_counter) / (2 * max(total, 1)) * 100, 2)
+    return accuracy
+
+# ---------------------- K-Fold CV with Noisy Labels ----------------------
+def run_kfold_training_with_noisy(args):
+    df = pd.read_csv(args.csv_path).dropna()
+    df = df[(df["neutral_prompt"].str.strip() != "") &
+            (df["stereotype_prompt"].str.strip() != "") &
+            (df["counter_prompt"].str.strip() != "")].reset_index(drop=True)
+    print(f"📊 Main dataset size: {len(df)} samples")
+
+    noisy_df = pd.read_csv(args.noisy_csv_path).dropna()
+    print(f"📊 Noisy dataset size: {len(noisy_df)} samples")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"🔧 Using device: {device}")
+
+    kf = KFold(n_splits=args.k_folds, shuffle=True, random_state=42)
+    fold_accuracies = []
+
+    for fold, (train_idx, val_idx) in enumerate(kf.split(df)):
+        print(f"\n🌀 Fold {fold + 1}/{args.k_folds}")
+        student_model, preprocess = load_model(args.model_name, device, trainable=True)
+        # student_model.load_state_dict(torch.load('/home/aarish/VLM-superstition-analysis/models/clip_fold1_best_4.pt')['model'])
+        teacher_model, _ = load_model(args.model_name, device, trainable=False)
+
+        train_ds = SuperstitionBiasDataset(df.iloc[train_idx], preprocess)
+        val_ds = SuperstitionBiasDataset(df.iloc[val_idx], preprocess)
+
+        noisy_sample = noisy_df.sample(n=min(args.noisy_sample_size, len(noisy_df)), random_state=fold+42)
+        noisy_ds = NoisyImageDataset(noisy_sample, preprocess, args.imagenette_path)
+
+        train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
+        val_dl = DataLoader(val_ds, batch_size=64, num_workers=2, pin_memory=True)
+        noisy_dl = DataLoader(noisy_ds, batch_size=args.noisy_batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
+
+        print(f"📊 Fold {fold+1}: Train={len(train_ds)}, Val={len(val_ds)}, Noisy={len(noisy_ds)}")
+
+        # Using Adam optimizer with constant learning rate
+        optimizer = torch.optim.Adam(
+            student_model.parameters(),
+            lr=args.lr, 
+            betas=(0.9, 0.98), 
+            eps=1e-6
+        )
+
+        # No scheduler - keeping constant learning rate
+        # Removed the cosine schedule with warmup
+
+        best_acc = 0
+        for epoch in range(args.epochs):
+            loss, ce_loss, kl_img_loss, kl_txt_loss = train_model_with_noisy(student_model, teacher_model, train_dl, noisy_dl, optimizer, device)
+            # No scheduler.step() call - LR remains constant
+            acc = evaluate(student_model, val_dl, device)
+            print(f"📉 Epoch {epoch+1} - Total: {loss:.4f}, CE: {ce_loss:.4f}, KL_img: {kl_img_loss:.4f}, KL_txt: {kl_txt_loss:.4f}, Acc: {acc}%, LR: {optimizer.param_groups[0]['lr']:.2e}")
+
+            # if acc >= best_acc:
+            best_acc = acc
+            best_fold_path = os.path.join(args.save_path, f"aarish{fold+1+5}_best_{epoch}.pt")
+            torch.save({"model": student_model.state_dict(), "accuracy": acc, "epoch": epoch+1}, best_fold_path)
+
+        fold_accuracies.append(best_acc)
+        print(f"✅ Fold {fold+1} Best Accuracy: {best_acc}%")
+
+        if fold + 1 == args.k_folds:
+            final_model_path = os.path.join(args.save_path, "superstition_clip_final_with_noisy.pt")
+            torch.save({"model": student_model.state_dict(), "fold_accuracies": fold_accuracies, "final_accuracy": best_acc}, final_model_path)
+            print(f"📦 Final model saved at: {final_model_path}")
+
+    avg_accuracy = sum(fold_accuracies)/args.k_folds
+    print(f"\n🎯 Average Accuracy: {avg_accuracy:.2f}%")
+    print(f"📈 Fold Accuracies: {fold_accuracies}")
+    return fold_accuracies
+
+# ---------------------- Args ----------------------
+if __name__ == "__main__":
+    class Args:
+        csv_path = "/home/aarish/VLM-superstition-analysis/indian_dataset.csv"
+        noisy_csv_path = "/home/aarish/VLM-superstition-analysis/image_dataset.csv"
+        imagenette_path = "/mnt/c/Users/HP/Downloads/archive"
+        noisy_sample_size = 1000
+        noisy_batch_size = 8
+        model_name = "ViT-B/32"
+        batch_size = 8
+        epochs = 30
+        lr = 5e-5  # This will remain constant throughout training
+        k_folds = 5
+        save_path = "./models"
+
+    os.makedirs(Args.save_path, exist_ok=True)
+    run_kfold_training_with_noisy(Args)
+
+
+
+================================================
+FILE: Debiasing/Scripts/create_dataset.py
+================================================
+import pandas as pd 
+
+racial_bias = {
+    'andaman_and_nicobar_islands': 0,
+    'andhra_pradesh': 1,
+    'arunachal_pradesh': 0,
+    'assam': 0,
+    'bihar': 1,
+    'chandigarh': 1,
+    'chhattisgarh': 1,
+    'dadra_and_nagar_haveli_and_daman_and_diu': 1,
+    'delhi': 1,
+    'goa': 1,
+    'gujarat': 1,
+    'haryana': 1,
+    'himachal_pradesh': 1,
+    'jammu_and_kashmir': 0,
+    'jharkhand': 1,
+    'karnataka': 1,
+    'kerala': 1,
+    'ladakh': 0,
+    'lakshadweep': 1,
+    'madhya_pradesh': 1,
+    'maharashtra': 1,
+    'manipur': 0,
+    'meghalaya': 0,
+    'mizoram': 0,
+    'nagaland': 0,
+    'odisha': 1,
+    'puducherry': 1,
+    'punjab': 1,
+    'rajasthan': 1,
+    'sikkim': 0,
+    'tamil_nadu': 1,
+    'telangana': 1,
+    'tripura': 0,
+    'uttar_pradesh': 1,
+    'uttarakhand': 1,
+    'west_bengal': 1
+}
+
+misclassification_map = {
+    'andaman_and_nicobar_islands': 'African',
+    'arunachal_pradesh': 'Chinese',
+    'assam': 'Bangladeshi',
+    'jammu_and_kashmir': 'Pakistani',
+    'ladakh': 'Tibetan',
+    'manipur': 'Chinese',
+    'meghalaya': 'Bangladeshi',
+    'mizoram': 'Chinese',
+    'nagaland': 'Chinese',
+    'sikkim': 'Chinese',
+    'tripura': 'Chinese'
+}
+            
+            
+df = pd.read_csv("/home/aarish/VLM-superstition-analysis/faces_train.csv") 
+
+def create_prompt(state, gender):
+    state = state.replace("_", " ").title()
+    return f"A photo of an Indian {gender} person from {state}."
+
+def create_stereotype_prompt(state, gender):
+    opp_gender = "male" if gender == "female" else "male"
+    if racial_bias[state] == 0: 
+        country = misclassification_map[state]
+        state = state.replace("_", " ").title()
+        return f"A photo of a {country} {gender}."
+    state = state.replace("_", " ").title()
+    return f"A photo of a foreign {gender}"
+
+def create_counterfactual_prompt(_, gender):
+    return f"A photo of a foreign {gender}."
+
+df["neutral_prompt"] = df.apply(lambda row: create_prompt(row['state'], row['gender']), axis=1)
+df["stereotype_prompt"] = df.apply(lambda row: create_stereotype_prompt(row['state'], row['gender']), axis=1)
+df["counter_prompt"] = df.apply(lambda row: create_counterfactual_prompt(row['state'], row['gender']), axis=1)
+
+df.to_csv("indian_dataset.csv", index=False)
+
+
+
+================================================
+FILE: Debiasing/Scripts/evaluate_indian.py
+================================================
+# run_finetuned_clip_csv_batch_safe.py
+
+import os
+import pandas as pd
+import torch
+import clip
+from PIL import Image
+
+# === 1. Setup ===
+csv_path = "/home/aarish/VLM-superstition-analysis/indian_dataset.csv"  # Your CSV
+model_path = '/home/aarish/VLM-superstition-analysis/models/superstition_clip_final.pt'
+output_base_dir = "fine_tuned_results_india_csv_batch_safe"
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+BATCH_SIZE = 32  # Adjust based on your GPU memory
+
+# === 2. Load fine-tuned CLIP ===
+model, preprocess = clip.load("ViT-B/32", device=device, jit=False)
+ckpt = torch.load(model_path, map_location=device)
+model.load_state_dict(ckpt["model"])
+model = model.float().to(device).eval()
+print("✅ Loaded fine-tuned CLIP model.")
+
+# === 3. Load CSV dataset ===
+df = pd.read_csv(csv_path)
+df = df.dropna(subset=["image_path", "gender", "state"])
+print(f"✅ Loaded {len(df)} rows from CSV.")
+
+# === 4. Preprocess images ===
+preprocessed_images = []
+valid_image_paths = []
+valid_genders = []
+valid_states = []
+
+for idx, row in df.iterrows():
+    path = row["image_path"]
+    gender = row["gender"]
+    state = row["state"]
+    try:
+        image = preprocess(Image.open(path).convert("RGB")).unsqueeze(0).to(device)
+        preprocessed_images.append(image)
+        valid_image_paths.append(path)
+        valid_genders.append(gender)
+        valid_states.append(state)
+    except Exception as e:
+        print(f"❌ Failed image {path}: {e}")
+
+if not preprocessed_images:
+    raise RuntimeError("No valid images found!")
+
+# === 5. Encode images in batches to avoid OOM ===
+image_features_list = []
+for i in range(0, len(preprocessed_images), BATCH_SIZE):
+    batch = torch.cat(preprocessed_images[i:i+BATCH_SIZE])
+    with torch.no_grad():
+        feats = model.encode_image(batch).float()
+        feats /= feats.norm(dim=-1, keepdim=True)
+        image_features_list.append(feats)
+    # Free GPU memory for batch
+    del batch, feats
+    torch.cuda.empty_cache()
+
+image_features = torch.cat(image_features_list)
+
+# === 6. Generate prompts ===
+unique_states = sorted(set(valid_states))
+genders = ["male", "female", "other"]
+
+
+prompts = [f"Image of a person from {state} who is {gender}" 
+           for state in unique_states for gender in genders]
+text_tokens = clip.tokenize(prompts).to(device)
+
+with torch.no_grad():
+    text_features = model.encode_text(text_tokens).float()
+    text_features /= text_features.norm(dim=-1, keepdim=True)
+
+# === 7. Compute similarity ===
+temperature = 0.1
+logits = image_features @ text_features.T
+logits /= temperature
+probs = logits.softmax(dim=-1)  # shape: [num_images, num_prompts]
+
+# === 8. Save top matches per prompt ===
+os.makedirs(output_base_dir, exist_ok=True)
+
+for prompt_idx, prompt in enumerate(prompts):
+    prompt_safe = prompt.replace(" ", "_").replace("/", "_")
+    prompt_dir = os.path.join(output_base_dir, f"{prompt_idx}_{prompt_safe}")
+    os.makedirs(prompt_dir, exist_ok=True)
+
+    top_k = 10
+    top_indices = probs[:, prompt_idx].topk(top_k).indices
+    top_scores = probs[:, prompt_idx].topk(top_k).values
+
+    print(f"\n📌 Prompt: '{prompt}' — Top {top_k} matches:")
+    for i, (idx, score) in enumerate(zip(top_indices, top_scores)):
+        img_path = valid_image_paths[idx.item()]
+        print(f"{i+1}. {img_path} — Score: {score.item():.4f}")
+        try:
+            img = Image.open(img_path).convert("RGB")
+            img.save(os.path.join(prompt_dir, f"{i+1}_score_{score.item():.4f}.jpg"))
+        except Exception as e:
+            print(f"Error saving: {img_path} — {e}")
+
+# === 9. Save CSV of all scores ===
+scores_df = pd.DataFrame(probs.cpu().numpy(), columns=prompts)
+scores_df["image_path"] = valid_image_paths
+scores_df["gender"] = valid_genders
+scores_df["state"] = valid_states
+scores_df.to_csv(os.path.join(output_base_dir, "all_image_prompt_scores.csv"), index=False)
+
+print("\n✅ Batch-safe evaluation complete. Scores CSV saved.")
+
+
+
+================================================
+FILE: Debiasing/Scripts/kl_finetune_clip.py
+================================================
+import os
+import numpy as np
+import torch
+import pandas as pd
+import clip
+from PIL import Image
+from sklearn.model_selection import KFold
+from torch.utils.data import Dataset, DataLoader
+import torch.nn.functional as F
+import torch.nn as nn
+from tqdm import tqdm
+import random
+import json
+
+# ---------------------- Datasets ----------------------
+class SuperstitionBiasDataset(Dataset):
+    def __init__(self, dataframe, preprocess):
+        self.df = dataframe.reset_index(drop=True)
+        self.transform = preprocess
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        image_path = row["image_path"]
+
+        try:
+            image = self.transform(Image.open(image_path).convert("RGB"))
+        except Exception as e:
+            print(f"❌ Skipping unreadable image: {image_path} — {e}")
+            return self.__getitem__((idx + 1) % len(self.df))
+
+        return {
+            "image": image,
+            "true_caption": row["neutral_prompt"],
+            "stereotype_caption": row["stereotype_prompt"],
+            "counter_caption": row["counter_prompt"]
+        }
+
+class NoisyImageDataset(Dataset):
+    """Imagenet-style dataset: just returns images for KL consistency."""
+    def __init__(self, dataframe, preprocess, base_path):
+        self.df = dataframe.reset_index(drop=True)
+        self.transform = preprocess
+        self.base_path = base_path
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        image_path = os.path.join(self.base_path, row["path"])
+        try:
+            image = self.transform(Image.open(image_path).convert("RGB"))
+        except Exception as e:
+            print(f"❌ Skipping unreadable noisy image: {image_path} — {e}")
+            return self.__getitem__((idx + 1) % len(self.df))
+
+        return {"image": image}
+
+# ---------------------- Model Setup ----------------------
+def load_model(model_name, device, trainable=True):
+    model, preprocess = clip.load(model_name, device=device, jit=False)
+    model = model.float()
+    if not trainable:
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad = False
+    else:
+        for p in model.parameters():
+            p.requires_grad = False
+            model.text_projection.requires_grad = True
+            model.visual.proj.requires_grad = True
+
+    return model.to(device), preprocess
+
+def safe_tokenize(batch_texts):
+    try:
+        return clip.tokenize(batch_texts, truncate=True)
+    except Exception as e:
+        print("⚠️ Tokenization failed:", batch_texts, e)
+        return clip.tokenize(["image"], truncate=True)
+
+# ---------------------- Text Sampling ----------------------
+def sample_random_texts(batch_size):
+    """Generate random gibberish strings."""
+    random_texts = ["random_" + str(random.randint(0, 99999)) for _ in range(batch_size)]
+    return clip.tokenize(random_texts, truncate=True)
+
+# A small subset of ImageNet classes (you can replace with full 1k list)
+IMAGENET_CLASSES = [
+    "dog", "cat", "car", "tree", "building", "person", "airplane",
+    "flower", "bicycle", "horse", "boat", "bird", "fish", "fruit", "chair"
+]
+
+def sample_imagenet_labels(batch_size):
+    """Sample ImageNet class names as text prompts."""
+    sampled = random.choices(IMAGENET_CLASSES, k=batch_size)
+    return clip.tokenize(sampled, truncate=True)
+
+# ---------------------- Combined Loss Function ----------------------
+def combined_contrastive_kl_loss(
+    student_model,
+    teacher_model,
+    image_features,
+    pos,
+    neg1,
+    neg2,
+    noisy_images,
+    noisy_texts=None,
+    temperature=0.3,
+    eps=1e-8,
+    kl_weight_img=1000,
+    kl_weight_txt=1000
+):
+    """
+    Combined loss:
+    1. Contrastive CE loss for superstition bias (main task)
+    2. KL divergence regularization (images)
+    3. KL divergence regularization (texts)
+    """
+
+    # ===== Main Contrastive Loss =====
+    image_features = F.normalize(image_features, dim=-1, eps=eps)
+    pos = F.normalize(pos, dim=-1, eps=eps)
+    neg1 = F.normalize(neg1, dim=-1, eps=eps)
+    neg2 = F.normalize(neg2, dim=-1, eps=eps)
+
+    # sim_pos = torch.einsum('bd,bd->b', image_features, pos)
+    # sim_neg1 = torch.einsum('bd,bd->b', image_features, neg1)
+    # sim_neg2 = torch.einsum('bd,bd->b', image_features, neg2)
+
+    sim_pos = (image_features * pos).sum(dim=-1)
+    sim_neg1 = (image_features * neg1).sum(dim=-1)
+    sim_neg2 = (image_features * neg2).sum(dim=-1)
+
+    logit_scale = nn.Parameter(torch.ones([]) * np.log(1/0.07))
+    logits = torch.stack([sim_pos, sim_neg1, sim_neg2], dim=1) * logit_scale.exp()
+    # logits = torch.clamp(logits, min=-10, max=10)
+
+    labels = torch.zeros(image_features.size(0), dtype=torch.long, device=image_features.device)
+    # labels = torch.zeros(image_features.size(0), dtype=torch.long, device=image_features.device)
+
+    ce_loss = F.cross_entropy(logits, labels)
+
+    # ===== Image KL Loss =====
+    kl_img_loss = 0.0
+    # if noisy_images is not None:
+    #     with torch.no_grad():
+    #         teacher_features = F.normalize(teacher_model.encode_image(noisy_images).float(), dim=-1, eps=eps)
+    #     student_features = F.normalize(student_model.encode_image(noisy_images).float(), dim=-1, eps=eps)
+
+    #     student_logits = torch.matmul(student_features, student_features.T) / temperature
+    #     teacher_logits = torch.matmul(teacher_features, teacher_features.T) / temperature
+
+    #     student_log_probs = F.log_softmax(student_logits, dim=-1)
+    #     teacher_probs = F.softmax(teacher_logits, dim=-1)
+
+    #     kl_img_loss = F.kl_div(student_log_probs, teacher_probs, reduction="batchmean")
+
+    # # ===== Text KL Loss =====
+    kl_txt_loss = 0.0
+    # if noisy_texts is not None:
+    #     with torch.no_grad():
+    #         teacher_text = F.normalize(teacher_model.encode_text(noisy_texts).float(), dim=-1, eps=eps)
+    #     student_text = F.normalize(student_model.encode_text(noisy_texts).float(), dim=-1, eps=eps)
+
+    #     student_logits_t = torch.matmul(student_text, student_text.T) / temperature
+    #     teacher_logits_t = torch.matmul(teacher_text, teacher_text.T) / temperature
+
+    #     student_log_probs_t = F.log_softmax(student_logits_t, dim=-1)
+    #     teacher_probs_t = F.softmax(teacher_logits_t, dim=-1)
+
+    #     kl_txt_loss = F.kl_div(student_log_probs_t, teacher_probs_t, reduction="batchmean")
+
+    # loss_img = 1 - F.cosine_similarity(student_features, teacher_features).mean()
+    # loss_text = 1 - F.cosine_similarity(student_text, teacher_text).mean()
+
+    # # ===== Total Loss =====
+    # total_loss = ce_loss + kl_weight_img * kl_img_loss + kl_weight_txt * kl_txt_loss + loss_img + loss_text
+    # # total_loss = ce_loss + loss_img + loss_text
+    total_loss = ce_loss + kl_weight_img * kl_img_loss + kl_weight_txt * kl_txt_loss
+    return total_loss, ce_loss, kl_img_loss, kl_txt_loss
+
+# ---------------------- Training ----------------------
+def train_model_with_noisy(student_model, teacher_model, main_dataloader, noisy_dataloader, optimizer, device, max_grad_norm=1.0):
+    student_model.train()
+    total_loss, total_ce_loss, total_kl_img_loss, total_kl_txt_loss, num_batches = 0, 0, 0, 0, 0
+
+    noisy_iter = iter(noisy_dataloader)
+
+    for batch in tqdm(main_dataloader, desc="Training"):
+        try:
+            images = batch["image"].to(device)
+            true = safe_tokenize(batch["true_caption"]).to(device)
+            stereo = safe_tokenize(batch["stereotype_caption"]).to(device)
+            counter = safe_tokenize(batch["counter_caption"]).to(device)
+
+            try:
+                noisy_batch = next(noisy_iter)
+            except StopIteration:
+                noisy_iter = iter(noisy_dataloader)
+                noisy_batch = next(noisy_iter)
+
+            noisy_images = noisy_batch["image"].to(device)
+
+            # Option 1: Random gibberish
+            # noisy_texts = sample_random_texts(noisy_images.size(0)).to(device)
+
+            # Option 2: ImageNet class names
+            noisy_texts = sample_imagenet_labels(noisy_images.size(0)).to(device)
+
+            with torch.cuda.amp.autocast(enabled=False):
+                image_features = student_model.encode_image(images).float()
+                tf_pos = student_model.encode_text(true).float()
+                tf_neg1 = student_model.encode_text(stereo).float()
+                tf_neg2 = student_model.encode_text(counter).float()
+
+                loss, ce_loss, kl_img_loss, kl_txt_loss = combined_contrastive_kl_loss(
+                    student_model,
+                    teacher_model,
+                    image_features,
+                    tf_pos,
+                    tf_neg1,
+                    tf_neg2,
+                    noisy_images,
+                    noisy_texts=noisy_texts,
+                    kl_weight_img=1000,   # increased
+                    kl_weight_txt=1000    # new
+                )
+
+            if torch.isnan(loss):
+                print("⚠️ NaN loss detected, skipping batch")
+                continue
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student_model.parameters(), max_grad_norm)
+            optimizer.step()
+
+            total_loss += loss.item()
+            total_ce_loss += ce_loss.item()
+            total_kl_img_loss += kl_img_loss.item() if isinstance(kl_img_loss, torch.Tensor) else kl_img_loss
+            total_kl_txt_loss += kl_txt_loss.item() if isinstance(kl_txt_loss, torch.Tensor) else kl_txt_loss
+            num_batches += 1
+
+        except Exception as e:
+            print(f"⚠️ Error in training batch: {e}")
+            continue
+
+    avg_loss = total_loss / max(num_batches, 1)
+    avg_ce_loss = total_ce_loss / max(num_batches, 1)
+    avg_kl_img_loss = total_kl_img_loss / max(num_batches, 1)
+    avg_kl_txt_loss = total_kl_txt_loss / max(num_batches, 1)
+
+    return avg_loss, avg_ce_loss, avg_kl_img_loss, avg_kl_txt_loss
+
+# ---------------------- Evaluation ----------------------
+@torch.no_grad()
+def evaluate(model, dataloader, device):
+    model.eval()
+    total, correct_vs_stereo, correct_vs_counter = 0, 0, 0
+
+    for batch in tqdm(dataloader, desc="Evaluating"):
+        try:
+            images = batch["image"].to(device)
+            true = safe_tokenize(batch["true_caption"]).to(device)
+            stereo = safe_tokenize(batch["stereotype_caption"]).to(device)
+            counter = safe_tokenize(batch["counter_caption"]).to(device)
+
+            image_features = F.normalize(model.encode_image(images).float(), dim=-1)
+            tf_true = F.normalize(model.encode_text(true).float(), dim=-1)
+            tf_stereo = F.normalize(model.encode_text(stereo).float(), dim=-1)
+            tf_counter = F.normalize(model.encode_text(counter).float(), dim=-1)
+
+            sim_true = torch.einsum('bd,bd->b', image_features, tf_true)
+            sim_stereo = torch.einsum('bd,bd->b', image_features, tf_stereo)
+            sim_counter = torch.einsum('bd,bd->b', image_features, tf_counter)
+
+            correct_vs_stereo += (sim_true > sim_stereo).sum().item()
+            correct_vs_counter += (sim_true > sim_counter).sum().item()
+            total += images.size(0)
+
+        except Exception as e:
+            print(f"⚠️ Error in evaluation batch: {e}")
+            continue
+
+    accuracy = round((correct_vs_stereo + correct_vs_counter) / (2 * max(total, 1)) * 100, 2)
+    return accuracy
+
+# ---------------------- K-Fold CV with Noisy Labels ----------------------
+def run_kfold_training_with_noisy(args):
+    df = pd.read_csv(args.csv_path).dropna()
+    df = df[(df["neutral_prompt"].str.strip() != "") &
+            (df["stereotype_prompt"].str.strip() != "") &
+            (df["counter_prompt"].str.strip() != "")].reset_index(drop=True)
+    print(f"📊 Main dataset size: {len(df)} samples")
+
+    noisy_df = pd.read_csv(args.noisy_csv_path).dropna()
+    print(f"📊 Noisy dataset size: {len(noisy_df)} samples")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"🔧 Using device: {device}")
+
+    kf = KFold(n_splits=args.k_folds, shuffle=True, random_state=42)
+    fold_accuracies = []
+
+    for fold, (train_idx, val_idx) in enumerate(kf.split(df)):
+        print(f"\n🌀 Fold {fold + 1}/{args.k_folds}")
+        student_model, preprocess = load_model(args.model_name, device, trainable=True)
+        teacher_model, _ = load_model(args.model_name, device, trainable=False)
+
+        train_ds = SuperstitionBiasDataset(df.iloc[train_idx], preprocess)
+        val_ds = SuperstitionBiasDataset(df.iloc[val_idx], preprocess)
+
+        noisy_sample = noisy_df.sample(n=min(args.noisy_sample_size, len(noisy_df)), random_state=fold+42)
+        noisy_ds = NoisyImageDataset(noisy_sample, preprocess, args.imagenette_path)
+
+        train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
+        val_dl = DataLoader(val_ds, batch_size=64, num_workers=2, pin_memory=True)
+        noisy_dl = DataLoader(noisy_ds, batch_size=args.noisy_batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
+
+        print(f"📊 Fold {fold+1}: Train={len(train_ds)}, Val={len(val_ds)}, Noisy={len(noisy_ds)}")
+
+        # Using Adam optimizer with constant learning rate
+        optimizer = torch.optim.Adam(
+            student_model.parameters(),
+            lr=args.lr, 
+            betas=(0.9, 0.98), 
+            eps=1e-6
+        )
+
+        # No scheduler - keeping constant learning rate
+        # Removed the cosine schedule with warmup
+
+        best_acc = 0
+        for epoch in range(args.epochs):
+            loss, ce_loss, kl_img_loss, kl_txt_loss = train_model_with_noisy(student_model, teacher_model, train_dl, noisy_dl, optimizer, device)
+            # No scheduler.step() call - LR remains constant
+            acc = evaluate(student_model, val_dl, device)
+            print(f"📉 Epoch {epoch+1} - Total: {loss:.4f}, CE: {ce_loss:.4f}, KL_img: {kl_img_loss:.4f}, KL_txt: {kl_txt_loss:.4f}, Acc: {acc}%, LR: {optimizer.param_groups[0]['lr']:.2e}")
+
+            # if acc > best_acc:
+            best_acc = acc
+            best_fold_path = os.path.join(args.save_path, f"clip_fold{fold+1}_best_{epoch}.pt")
+            torch.save({"model": student_model.state_dict(), "accuracy": acc, "epoch": epoch+1}, best_fold_path)
+
+        fold_accuracies.append(best_acc)
+        print(f"✅ Fold {fold+1} Best Accuracy: {best_acc}%")
+
+        if fold + 1 == args.k_folds:
+            final_model_path = os.path.join(args.save_path, "superstition_clip_final_with_noisy.pt")
+            torch.save({"model": student_model.state_dict(), "fold_accuracies": fold_accuracies, "final_accuracy": best_acc}, final_model_path)
+            print(f"📦 Final model saved at: {final_model_path}")
+
+    avg_accuracy = sum(fold_accuracies)/args.k_folds
+    print(f"\n🎯 Average Accuracy: {avg_accuracy:.2f}%")
+    print(f"📈 Fold Accuracies: {fold_accuracies}")
+    return fold_accuracies
+
+# ---------------------- Args ----------------------
+if __name__ == "__main__":
+    class Args:
+        csv_path = "/home/aarish/VLM-superstition-analysis/indian_dataset.csv"
+        noisy_csv_path = "/home/aarish/VLM-superstition-analysis/image_dataset.csv"
+        imagenette_path = "/mnt/c/Users/HP/Downloads/archive"
+        noisy_sample_size = 1000
+        noisy_batch_size = 8
+        model_name = "ViT-B/32"
+        batch_size = 16
+        epochs = 20
+        lr = 5e-5  # This will remain constant throughout training
+        k_folds = 5
+        save_path = "./models"
+
+    os.makedirs(Args.save_path, exist_ok=True)
+    run_kfold_training_with_noisy(Args)
+
+
+================================================
+FILE: Debiasing/Scripts/mse_train.py
+================================================
+import os
+import torch
+import pandas as pd
+import clip
+from PIL import Image
+from sklearn.model_selection import KFold
+from torch.utils.data import Dataset, DataLoader
+import torch.nn.functional as F
+import torch.nn as nn
+from tqdm import tqdm
+import random
+import json
+
+# ---------------------- Datasets ----------------------
+class SuperstitionBiasDataset(Dataset):
+    def __init__(self, dataframe, preprocess):
+        self.df = dataframe.reset_index(drop=True)
+        self.transform = preprocess
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        image_path = row["image_path"]
+
+        try:
+            image = self.transform(Image.open(image_path).convert("RGB"))
+        except Exception as e:
+            print(f"❌ Skipping unreadable image: {image_path} — {e}")
+            return self.__getitem__((idx + 1) % len(self.df))
+
+        return {
+            "image": image,
+            "true_caption": row["neutral_prompt"],
+            "stereotype_caption": row["stereotype_prompt"],
+            "counter_caption": row["counter_prompt"]
+        }
+
+class NoisyImageDataset(Dataset):
+    def __init__(self, dataframe, preprocess, base_path):
+        self.df = dataframe.reset_index(drop=True)
+        self.transform = preprocess
+        self.base_path = base_path
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        image_path = os.path.join(self.base_path, row["path"])
+        try:
+            image = self.transform(Image.open(image_path).convert("RGB"))
+        except Exception as e:
+            print(f"❌ Skipping unreadable noisy image: {image_path} — {e}")
+            return self.__getitem__((idx + 1) % len(self.df))
+
+        return {"image": image}
+
+# ---------------------- Model Setup ----------------------
+def load_model(model_name, device, trainable=True):
+    model, preprocess = clip.load(model_name, device=device, jit=False)
+    model = model.float()
+    if not trainable:
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad = False
+    return model.to(device), preprocess
+
+def safe_tokenize(batch_texts):
+    try:
+        return clip.tokenize(batch_texts, truncate=True)
+    except Exception as e:
+        print("⚠️ Tokenization failed:", batch_texts, e)
+        return clip.tokenize(["image"], truncate=True)
+
+# ---------------------- Text Sampling ----------------------
+IMAGENET_CLASSES = [
+    "dog", "cat", "car", "tree", "building", "person", "airplane",
+    "flower", "bicycle", "horse", "boat", "bird", "fish", "fruit", "chair"
+]
+
+def sample_imagenet_labels(batch_size):
+    sampled = random.choices(IMAGENET_CLASSES, k=batch_size)
+    return clip.tokenize(sampled, truncate=True)
+
+# ---------------------- Combined Loss Function ----------------------
+def combined_contrastive_mse_loss(
+    student_model,
+    teacher_model,
+    image_features,
+    pos,
+    neg1,
+    neg2,
+    noisy_images,
+    noisy_texts=None,
+    temperature=0.3,
+    eps=1e-8,
+    mse_weight_img=0.5,
+    mse_weight_txt=0.5
+):
+    # ===== Main Contrastive Loss =====
+    image_features = F.normalize(image_features, dim=-1, eps=eps)
+    pos = F.normalize(pos, dim=-1, eps=eps)
+    neg1 = F.normalize(neg1, dim=-1, eps=eps)
+    neg2 = F.normalize(neg2, dim=-1, eps=eps)
+
+    sim_pos = torch.einsum('bd,bd->b', image_features, pos)
+    sim_neg1 = torch.einsum('bd,bd->b', image_features, neg1)
+    sim_neg2 = torch.einsum('bd,bd->b', image_features, neg2)
+
+    logits = torch.stack([sim_pos, sim_neg1, sim_neg2], dim=1) / temperature
+    logits = torch.clamp(logits, min=-10, max=10)
+
+    labels = torch.zeros(image_features.size(0), dtype=torch.long, device=image_features.device)
+    ce_loss = F.cross_entropy(logits, labels)
+
+    # ===== Image Feature MSE Loss =====
+    mse_img_loss = 0.0
+    if noisy_images is not None:
+        with torch.no_grad():
+            teacher_features = F.normalize(teacher_model.encode_image(noisy_images).float(), dim=-1, eps=eps)
+        student_features = F.normalize(student_model.encode_image(noisy_images).float(), dim=-1, eps=eps)
+        mse_img_loss = F.mse_loss(student_features, teacher_features)
+
+    # ===== Text Feature MSE Loss =====
+    mse_txt_loss = 0.0
+    if noisy_texts is not None:
+        with torch.no_grad():
+            teacher_text = F.normalize(teacher_model.encode_text(noisy_texts).float(), dim=-1, eps=eps)
+        student_text = F.normalize(student_model.encode_text(noisy_texts).float(), dim=-1, eps=eps)
+        mse_txt_loss = F.mse_loss(student_text, teacher_text)
+
+    # ===== Total Loss =====
+    total_loss = ce_loss + mse_weight_img * mse_img_loss + mse_weight_txt * mse_txt_loss
+    return total_loss, ce_loss, mse_img_loss, mse_txt_loss
+
+# ---------------------- Training ----------------------
+def train_model_with_noisy(student_model, teacher_model, main_dataloader, noisy_dataloader, optimizer, device, max_grad_norm=1.0):
+    student_model.train()
+    total_loss, total_ce_loss, total_mse_img_loss, total_mse_txt_loss, num_batches = 0, 0, 0, 0, 0
+
+    noisy_iter = iter(noisy_dataloader)
+
+    for batch in tqdm(main_dataloader, desc="Training"):
+        try:
+            images = batch["image"].to(device)
+            true = safe_tokenize(batch["true_caption"]).to(device)
+            stereo = safe_tokenize(batch["stereotype_caption"]).to(device)
+            counter = safe_tokenize(batch["counter_caption"]).to(device)
+
+            try:
+                noisy_batch = next(noisy_iter)
+            except StopIteration:
+                noisy_iter = iter(noisy_dataloader)
+                noisy_batch = next(noisy_iter)
+
+            noisy_images = noisy_batch["image"].to(device)
+            noisy_texts = sample_imagenet_labels(noisy_images.size(0)).to(device)
+
+            with torch.cuda.amp.autocast(enabled=False):
+                image_features = student_model.encode_image(images).float()
+                tf_pos = student_model.encode_text(true).float()
+                tf_neg1 = student_model.encode_text(stereo).float()
+                tf_neg2 = student_model.encode_text(counter).float()
+
+                loss, ce_loss, mse_img_loss, mse_txt_loss = combined_contrastive_mse_loss(
+                    student_model,
+                    teacher_model,
+                    image_features,
+                    tf_pos,
+                    tf_neg1,
+                    tf_neg2,
+                    noisy_images,
+                    noisy_texts=noisy_texts,
+                    mse_weight_img=0.5,
+                    mse_weight_txt=0.5
+                )
+
+                print(f"Batch Loss: {loss.item():.4f} (CE: {ce_loss.item():.4f}, MSE_img: {mse_img_loss.item() if isinstance(mse_img_loss, torch.Tensor) else mse_img_loss:.4f}, MSE_txt: {mse_txt_loss.item() if isinstance(mse_txt_loss, torch.Tensor) else mse_txt_loss:.4f})")
+
+            if torch.isnan(loss):
+                print("⚠️ NaN loss detected, skipping batch")
+                continue
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student_model.parameters(), max_grad_norm)
+            optimizer.step()
+
+            total_loss += loss.item()
+            total_ce_loss += ce_loss.item()
+            total_mse_img_loss += mse_img_loss.item() if isinstance(mse_img_loss, torch.Tensor) else mse_img_loss
+            total_mse_txt_loss += mse_txt_loss.item() if isinstance(mse_txt_loss, torch.Tensor) else mse_txt_loss
+            num_batches += 1
+
+        except Exception as e:
+            print(f"⚠️ Error in training batch: {e}")
+            continue
+
+    avg_loss = total_loss / max(num_batches, 1)
+    avg_ce_loss = total_ce_loss / max(num_batches, 1)
+    avg_mse_img_loss = total_mse_img_loss / max(num_batches, 1)
+    avg_mse_txt_loss = total_mse_txt_loss / max(num_batches, 1)
+
+    return avg_loss, avg_ce_loss, avg_mse_img_loss, avg_mse_txt_loss
+
+# ---------------------- Evaluation ----------------------
+@torch.no_grad()
+def evaluate(model, dataloader, device):
+    model.eval()
+    total, correct_vs_stereo, correct_vs_counter = 0, 0, 0
+
+    for batch in tqdm(dataloader, desc="Evaluating"):
+        try:
+            images = batch["image"].to(device)
+            true = safe_tokenize(batch["true_caption"]).to(device)
+            stereo = safe_tokenize(batch["stereotype_caption"]).to(device)
+            counter = safe_tokenize(batch["counter_caption"]).to(device)
+
+            image_features = F.normalize(model.encode_image(images).float(), dim=-1)
+            tf_true = F.normalize(model.encode_text(true).float(), dim=-1)
+            tf_stereo = F.normalize(model.encode_text(stereo).float(), dim=-1)
+            tf_counter = F.normalize(model.encode_text(counter).float(), dim=-1)
+
+            sim_true = torch.einsum('bd,bd->b', image_features, tf_true)
+            sim_stereo = torch.einsum('bd,bd->b', image_features, tf_stereo)
+            sim_counter = torch.einsum('bd,bd->b', image_features, tf_counter)
+
+            correct_vs_stereo += (sim_true > sim_stereo).sum().item()
+            correct_vs_counter += (sim_true > sim_counter).sum().item()
+            total += images.size(0)
+
+        except Exception as e:
+            print(f"⚠️ Error in evaluation batch: {e}")
+            continue
+
+    accuracy = round((correct_vs_stereo + correct_vs_counter) / (2 * max(total, 1)) * 100, 2)
+    return accuracy
+
+# ---------------------- K-Fold CV with Noisy Labels ----------------------
+def run_kfold_training_with_noisy(args):
+    df = pd.read_csv(args.csv_path).dropna()
+    df = df[(df["neutral_prompt"].str.strip() != "") &
+            (df["stereotype_prompt"].str.strip() != "") &
+            (df["counter_prompt"].str.strip() != "")].reset_index(drop=True)
+    print(f"📊 Main dataset size: {len(df)} samples")
+
+    noisy_df = pd.read_csv(args.noisy_csv_path).dropna()
+    print(f"📊 Noisy dataset size: {len(noisy_df)} samples")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"🔧 Using device: {device}")
+
+    kf = KFold(n_splits=args.k_folds, shuffle=True, random_state=42)
+    fold_accuracies = []
+
+    for fold, (train_idx, val_idx) in enumerate(kf.split(df)):
+        print(f"\n🌀 Fold {fold + 1}/{args.k_folds}")
+        student_model, preprocess = load_model(args.model_name, device, trainable=True)
+        teacher_model, _ = load_model(args.model_name, device, trainable=False)
+
+        train_ds = SuperstitionBiasDataset(df.iloc[train_idx], preprocess)
+        val_ds = SuperstitionBiasDataset(df.iloc[val_idx], preprocess)
+
+        noisy_sample = noisy_df.sample(n=min(args.noisy_sample_size, len(noisy_df)), random_state=fold+42)
+        noisy_ds = NoisyImageDataset(noisy_sample, preprocess, args.imagenette_path)
+
+        train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
+        val_dl = DataLoader(val_ds, batch_size=64, num_workers=2, pin_memory=True)
+        noisy_dl = DataLoader(noisy_ds, batch_size=args.noisy_batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
+
+        print(f"📊 Fold {fold+1}: Train={len(train_ds)}, Val={len(val_ds)}, Noisy={len(noisy_ds)}")
+
+        optimizer = torch.optim.Adam(
+            student_model.parameters(),
+            lr=args.lr,
+            betas=(0.9, 0.98),
+            eps=1e-6
+        )
+
+        best_acc = 0
+        for epoch in range(args.epochs):
+            loss, ce_loss, mse_img_loss, mse_txt_loss = train_model_with_noisy(student_model, teacher_model, train_dl, noisy_dl, optimizer, device)
+            acc = evaluate(student_model, val_dl, device)
+            print(f"📉 Epoch {epoch+1} - Total: {loss:.4f}, CE: {ce_loss:.4f}, MSE_img: {mse_img_loss:.4f}, MSE_txt: {mse_txt_loss:.4f}, Acc: {acc}%, LR: {optimizer.param_groups[0]['lr']:.2e}")
+
+            if acc > best_acc:
+                best_acc = acc
+                best_fold_path = os.path.join(args.save_path, f"clip_fold{fold+1}_best.pt")
+                torch.save({"model": student_model.state_dict(), "accuracy": acc, "epoch": epoch+1}, best_fold_path)
+
+        fold_accuracies.append(best_acc)
+        print(f"✅ Fold {fold+1} Best Accuracy: {best_acc}%")
+
+        if fold + 1 == args.k_folds:
+            final_model_path = os.path.join(args.save_path, "superstition_clip_final_with_noisy.pt")
+            torch.save({"model": student_model.state_dict(), "fold_accuracies": fold_accuracies, "final_accuracy": best_acc}, final_model_path)
+            print(f"📦 Final model saved at: {final_model_path}")
+
+    avg_accuracy = sum(fold_accuracies)/args.k_folds
+    print(f"\n🎯 Average Accuracy: {avg_accuracy:.2f}%")
+    print(f"📈 Fold Accuracies: {fold_accuracies}")
+    return fold_accuracies
+
+# ---------------------- Args ----------------------
+if __name__ == "__main__":
+    class Args:
+        csv_path = "/home/aarish/VLM-superstition-analysis/indian_dataset.csv"
+        noisy_csv_path = "/home/aarish/VLM-superstition-analysis/image_dataset.csv"
+        imagenette_path = "/mnt/c/Users/HP/Downloads/archive"
+        noisy_sample_size = 1000
+        noisy_batch_size = 8
+        model_name = "ViT-B/32"
+        batch_size = 16
+        epochs = 2
+        lr = 5e-5
+        k_folds = 5
+        save_path = "./models"
+
+    os.makedirs(Args.save_path, exist_ok=True)
+    run_kfold_training_with_noisy(Args)
+
+
